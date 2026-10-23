@@ -12,7 +12,7 @@ import signal
 import sys
 import webbrowser
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -106,7 +106,13 @@ def build_components(settings: Settings) -> dict[str, Any]:
     settings.ensure_dirs()
 
     if settings.mock_mode:
-        from mock_data import MockGitHubClient, MockLLMClient, MockWeChatSession
+        from mock_data import (
+            MockGitHubClient,
+            MockLLMClient,
+            MockWeChatSession,
+            mock_fetch_curated_repos,
+            mock_fetch_hn_repos,
+        )
 
         github: Any = MockGitHubClient()
         llm: Any = MockLLMClient()
@@ -116,6 +122,8 @@ def build_components(settings: Settings) -> dict[str, Any]:
             retry_delays=(),
         )
         model_name = "mock-model"
+        hn_fetch: Any = mock_fetch_hn_repos
+        curated_fetch: Any = mock_fetch_curated_repos
     else:
         github = GitHubClient(settings.github_token)
         llm = (
@@ -133,6 +141,11 @@ def build_components(settings: Settings) -> dict[str, Any]:
         )
         notifier = WeChatNotifier(settings.wechat_webhook_url)
         model_name = settings.llm_model
+        from sources_curated import fetch_curated_repos
+        from sources_hn import fetch_hn_repos
+
+        hn_fetch = fetch_hn_repos
+        curated_fetch = fetch_curated_repos
 
     return {
         "db": Database(settings.db_path),
@@ -145,6 +158,8 @@ def build_components(settings: Settings) -> dict[str, Any]:
             model_name=model_name,
         ),
         "notifier": notifier,
+        "hn_fetch": hn_fetch,
+        "curated_fetch": curated_fetch,
     }
 
 
@@ -152,17 +167,116 @@ def build_components(settings: Settings) -> dict[str, Any]:
 
 
 def build_search_channels(settings: Settings) -> list[SearchChannel]:
-    """两条互补的抓取通道 —— 少任何一条，都有一整类项目永远看不见。
+    """两条互补的 GitHub 搜索通道 —— 少任何一条，都有一整类项目永远看不见。
 
     新生：近几天创建、门槛低 —— 系统的本职，发现刚出生的项目。
     新星：近几个月创建、门槛高 —— 补上「早就建好、最近才火」这一类。
     """
-    channels = [SearchChannel("新生", days=settings.search_days, min_stars=settings.min_stars)]
+    channels = [
+        SearchChannel("新生", days=settings.search_days,
+                      min_stars=settings.min_stars, source_key="newborn")
+    ]
     if settings.rising_enabled:
         channels.append(
-            SearchChannel("新星", days=settings.rising_days, min_stars=settings.rising_min_stars)
+            SearchChannel("新星", days=settings.rising_days,
+                          min_stars=settings.rising_min_stars, source_key="rising")
         )
     return channels
+
+
+# 发现来源的展示优先级：外部验证（hn/curated）比 GitHub 搜索更有信息量，
+# 同一仓库多通道命中时报告页展示优先级高的那个
+_SOURCE_PRIORITY = {"hn": 3, "curated": 2, "rising": 1, "newborn": 0}
+
+
+def _fetch_hn_channel(
+    settings: Settings, github: Any, limit: int, hn_fetch: Any
+) -> tuple[list, list[str]]:
+    """社区验证通道：HN 讨论 → 仓库元数据。返回 (repos, errors)。"""
+    if not settings.hn_enabled or hn_fetch is None:
+        return [], []
+    try:
+        stories = hn_fetch(
+            days=settings.hn_days, min_points=settings.hn_min_points, limit=limit
+        )
+    except Exception as exc:  # noqa: BLE001 — 通道级兜底，任何异常都不毁整轮
+        from sources_hn import HNError
+
+        if not isinstance(exc, HNError):
+            LOGGER.error("HN 通道意外异常，跳过: %s", exc)
+        else:
+            LOGGER.error("HN 通道抓取失败，跳过: %s", exc)
+        return [], [f"HN 通道: {exc}"]
+
+    story_by_repo = {s.repo_full_name: s for s in stories}
+    fetch_meta = getattr(github, "fetch_repo_metadata", None)
+    repos = fetch_meta(list(story_by_repo)) if fetch_meta else []
+    for repo in repos:
+        story = story_by_repo.get(repo.full_name)
+        repo.source = "hn"
+        if story:
+            repo.external_signals = {
+                "hn_points": story.points,
+                "hn_comments": story.comments,
+                "hn_title": story.title,
+            }
+    LOGGER.info("HN 通道得到 %d 个仓库", len(repos))
+    return repos, []
+
+
+def _fetch_curated_channel(
+    settings: Settings, github: Any, limit: int, curated_fetch: Any
+) -> tuple[list, list[str]]:
+    """人类精选通道：推荐存档 → 仓库元数据。返回 (repos, errors)。
+
+    单源失败在 fetcher 内部已消化，这里不再产生 error ——
+    三个源全挂才算这条通道挂，而那种情况它返回空列表，
+    与「近期没有新推荐」无法区分，静默跳过即可。
+    """
+    if not settings.curated_enabled or curated_fetch is None:
+        return [], []
+    since = datetime.now().astimezone() - timedelta(days=settings.curated_days)
+    picks = curated_fetch(
+        github, since_iso=since.strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
+    pick_by_repo = {p.repo_full_name: p for p in picks}
+    fetch_meta = getattr(github, "fetch_repo_metadata", None)
+    repos = fetch_meta(list(pick_by_repo)[:limit]) if fetch_meta else []
+    for repo in repos:
+        repo.source = "curated"
+        pick = pick_by_repo.get(repo.full_name)
+        if pick:
+            repo.external_signals = {"curated_by": pick.curated_by}
+    LOGGER.info("人类精选通道得到 %d 个仓库", len(repos))
+    return repos, []
+
+
+def _merge_channels(per_channel: list[list], limit: int) -> list:
+    """四通道交替取样 + 跨通道信号合并。
+
+    同一仓库被多条通道命中是更强的验证信号：external_signals 取并集，
+    source 取优先级高的（hn > curated > rising > newborn）。
+    """
+    from github_client import _interleave
+
+    signals: dict[str, dict] = {}
+    best_source: dict[str, str] = {}
+    for channel_repos in per_channel:
+        for repo in channel_repos:
+            if repo.external_signals:
+                signals.setdefault(repo.full_name, {}).update(repo.external_signals)
+            cur = best_source.get(repo.full_name)
+            if cur is None or _SOURCE_PRIORITY.get(repo.source, 0) > _SOURCE_PRIORITY.get(cur, 0):
+                best_source[repo.full_name] = repo.source
+
+    pooled = _interleave(per_channel, limit)
+    for repo in pooled:
+        merged_sig = signals.get(repo.full_name)
+        if merged_sig:
+            # 先并上其他通道的信号，再保留本通道已有的键（本通道是 firsthand 数据）
+            repo.external_signals = {**merged_sig, **repo.external_signals}
+        repo.source = best_source.get(repo.full_name, repo.source)
+    return pooled
 
 
 def run_once(settings: Settings, *, report_date: date | None = None,
@@ -180,20 +294,47 @@ def run_once(settings: Settings, *, report_date: date | None = None,
     LOGGER.info("=" * 64)
     LOGGER.info("开始执行 | 日期 %s | 时区 %s", report_date, settings.timezone)
 
-    # --- 1. 抓取 -------------------------------------------------------
+    # --- 1. 抓取（四通道）-----------------------------------------------
+    # 捞一个比候选数大得多的池子：去重必须发生在截断【之前】。
+    # 否则前 N 名一旦全被推过，候选就是 0，而排在后面那些从没看过的
+    # 项目会被白白丢掉 —— 系统看起来还在跑，实际已经停止发现新项目了。
+    pool_limit = settings.candidate_count * settings.candidate_pool_factor
+    per_channel: list[list] = []
+    channel_errors: list[str] = []
+
     try:
-        # 捞一个比候选数大得多的池子：去重必须发生在截断【之前】。
-        # 否则前 N 名一旦全被推过，候选就是 0，而排在后面那些从没看过的
-        # 项目会被白白丢掉 —— 系统看起来还在跑，实际已经停止发现新项目了。
-        repos = github.search_channels(
-            channels=build_search_channels(settings),
-            limit=settings.candidate_count * settings.candidate_pool_factor,
+        per_channel.append(
+            github.search_channels(
+                channels=build_search_channels(settings), limit=pool_limit
+            )
         )
     except GitHubError as exc:
-        LOGGER.error("GitHub 抓取失败，本次跳过: %s", exc)
-        summary.reason = f"GitHub 抓取失败: {exc}"
-        summary.errors.append(str(exc))
+        LOGGER.error("GitHub 搜索通道全部失败: %s", exc)
+        channel_errors.append(f"GitHub 搜索: {exc}")
+
+    hn_repos, hn_errors = _fetch_hn_channel(
+        settings, github, pool_limit, comps.get("hn_fetch")
+    )
+    per_channel.append(hn_repos)
+    channel_errors.extend(hn_errors)
+
+    curated_repos, _ = _fetch_curated_channel(
+        settings, github, pool_limit, comps.get("curated_fetch")
+    )
+    per_channel.append(curated_repos)
+
+    repos = _merge_channels(per_channel, pool_limit)
+
+    # 部分通道失败可以容忍（其余通道照常供候选）；全部通道都颗粒无收
+    # 且存在报错，必须当作「抓取故障」上报 —— 否则会被下游误判成
+    # 「今日无新项目」而静默跳过。
+    if not repos and channel_errors:
+        summary.reason = f"全部抓取通道失败: {channel_errors[0]}"
+        summary.errors.extend(channel_errors)
+        LOGGER.error("全部抓取通道失败，本次跳过")
         return summary
+    # 部分失败不阻断，但要记进 summary，否则某条通道长期挂掉没人知道
+    summary.errors.extend(channel_errors)
 
     # 作者本人已归档 = 明确宣布不再维护，这是唯一无需模型判断的老掉牙硬信号。
     # 在去重之前就丢掉：它们不该占用候选名额，更不该花 LLM 的钱去问。
@@ -220,7 +361,23 @@ def run_once(settings: Settings, *, report_date: date | None = None,
     projects: list[AnalyzedProject] = []
     if candidates:
         github.enrich(candidates, max_chars=settings.readme_max_chars)
-        projects = analyzer.analyze_all(candidates)
+        # 每个候选花 2 次请求拉客观信号（贡献者 / 最新 release），
+        # 只对进入最终候选名单的项目花这个钱。mock 客户端没有这个
+        # 方法时跳过 —— maturity 公式对缺失信号取中性分。
+        fetch_signals = getattr(github, "fetch_repo_signals", None)
+        if fetch_signals is not None:
+            signals_by_repo = {}
+            for repo in candidates:
+                try:
+                    signals_by_repo[repo.full_name] = fetch_signals(repo.full_name)
+                except Exception:  # noqa: BLE001 — 单个仓库的信号失败不该毁掉整轮
+                    LOGGER.warning("客观信号获取异常 %s，按缺失处理", repo.full_name)
+                    signals_by_repo[repo.full_name] = None
+            projects = analyzer.analyze_all(
+                candidates, signals_by_repo=signals_by_repo
+            )
+        else:
+            projects = analyzer.analyze_all(candidates)
         for p in sorted(projects, key=lambda x: x.total_score, reverse=True):
             LOGGER.info(
                 "  %-40s 总分 %5.1f %s",

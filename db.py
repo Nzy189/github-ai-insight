@@ -41,13 +41,26 @@ CREATE INDEX IF NOT EXISTS idx_projects_backlog ON projects(status, total_score 
 
 # 后加的列。用 ALTER TABLE 补，老库升级时不丢数据。
 # 每项都是「事后想查却查不到」的东西：
-#   llm_model    换模型后回头对比打分质量，必须知道每条是哪个模型给的分
-#   from_backlog 这次推送是当日新项目还是候补池顶上来的
-#   report_url   report_path 是容器内路径，对外链接得单独存
+#   llm_model        换模型后回头对比打分质量，必须知道每条是哪个模型给的分
+#   from_backlog     这次推送是当日新项目还是候补池顶上来的
+#   report_url       report_path 是容器内路径，对外链接得单独存
+#   source           发现通道（newborn/rising/curated/hn）—— 回答「谁发现的它」
+#   project_type     类型标签（tool/framework/demo_stunt/…）—— 回答「这是哪类东西」
+#   external_signals 外部验证信号 JSON（HN 分数 / 精选来源）—— 回答「谁验证过它」
+#   repo_created_at / repo_pushed_at / forks / open_issues
+#     候补池还原时要重算 maturity 与渲染仓库信息表，这些字段丢了
+#     会让候补项目的成熟度被错算、报告页创建时间显示「—」
 MIGRATIONS: dict[str, str] = {
     "llm_model": "TEXT",
     "from_backlog": "INTEGER DEFAULT 0",
     "report_url": "TEXT",
+    "source": "TEXT DEFAULT ''",
+    "project_type": "TEXT DEFAULT 'tool'",
+    "external_signals": "TEXT DEFAULT '{}'",
+    "repo_created_at": "TEXT DEFAULT ''",
+    "repo_pushed_at": "TEXT DEFAULT ''",
+    "forks": "INTEGER DEFAULT 0",
+    "open_issues": "INTEGER DEFAULT 0",
 }
 
 _PUSHED_STATUSES = ("pushed", "degraded")

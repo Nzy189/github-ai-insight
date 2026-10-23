@@ -14,19 +14,29 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 LOGGER = logging.getLogger(__name__)
 
-# 评分维度权重（PRD §3.2）
+# 评分维度权重。maturity 不由 LLM 打分 —— 它由 GitHub 客观数据
+# （贡献者 / release / 提交时间 / fork 比）按确定性公式算出，见 maturity.py。
+# 「有用」的定义对齐用户确认的两条：求职与做方案的参考价值、开阔技术视野。
 SCORE_WEIGHTS: dict[str, float] = {
-    "utility": 0.35,
-    "problem_solving": 0.30,
-    "popularity": 0.25,
-    "nas_usability": 0.10,
+    "career_value": 0.30,
+    "awareness": 0.25,
+    "maturity": 0.25,
+    "utility": 0.20,
 }
 
 SCORE_LABELS_CN: dict[str, str] = {
-    "utility": "实用性",
-    "problem_solving": "解决问题",
-    "popularity": "受欢迎程度",
-    "nas_usability": "NAS 可用性",
+    "career_value": "职业参考价值",
+    "awareness": "视野价值",
+    "maturity": "成熟度",
+    "utility": "功能完整度",
+}
+
+PROJECT_TYPE_LABELS_CN: dict[str, str] = {
+    "tool": "实用工具",
+    "framework": "开发框架",
+    "demo_stunt": "炫技演示",
+    "learning_resource": "学习资源",
+    "platform": "平台服务",
 }
 
 
@@ -61,6 +71,18 @@ class Settings(BaseSettings):
     rising_enabled: bool = True
     rising_days: int = 90
     rising_min_stars: int = 500
+    # 「人类精选」通道：解析 GitHubDaily / HelloGitHub / 阮一峰周刊等
+    # 人类编辑维护的推荐存档。GitHubDaily 是 X 上最知名的 GitHub 推荐
+    # 账号之一，其推荐全量归档在 GitHub 仓库 —— 这是 X 信号的免费等价物。
+    # 只取近 N 天内有更新的推荐文件，靠 DB 去重滤掉早已见过的项目。
+    curated_enabled: bool = True
+    curated_days: int = 30
+    # 「社区验证」通道：Hacker News 上近 N 天、达到分数门槛、
+    # 链接指向 GitHub 仓库的讨论帖。points + 评论数是从业者真实
+    # 使用意向的信号，与 GitHub 的围观式热度是两回事。
+    hn_enabled: bool = True
+    hn_days: int = 7
+    hn_min_points: int = 10
     # 加权总分低于此值的项目直接标为 rejected：不推送、不进候补池、
     # 以后也不再抓回来分析。目的是别让候补池里堆满永远赢不了的项目。
     # 分析失败（降级）的不适用此规则 —— 那是 50 分的占位分，不代表项目差。
@@ -165,7 +187,11 @@ class Settings(BaseSettings):
         if not self.llm_api_key:
             warnings.append("LLM_API_KEY 未配置 — AI 分析将全部降级为 GitHub 元数据")
         if not self.github_token:
-            warnings.append("GITHUB_TOKEN 未配置 — 使用匿名请求，速率限制 60 次/小时")
+            warnings.append(
+                "GITHUB_TOKEN 未配置 — 匿名请求 60 次/小时。"
+                "新抓取通道（人类精选/社区验证）会为每个候选多花 1 次仓库元数据请求，"
+                "强烈建议配置 Token（5000 次/小时）"
+            )
         if not self.wechat_webhook_url:
             warnings.append("WECHAT_WEBHOOK_URL 未配置 — 跳过推送，仅生成报告与归档")
         if self.report_base_url.startswith("http://localhost"):

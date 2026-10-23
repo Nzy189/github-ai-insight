@@ -15,8 +15,8 @@ from typing import Any
 import markdown as md
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
-from config import SCORE_LABELS_CN, SCORE_WEIGHTS
-from models import AnalyzedProject
+from config import PROJECT_TYPE_LABELS_CN, SCORE_LABELS_CN, SCORE_WEIGHTS
+from models import AnalyzedProject, source_display
 
 LOGGER = logging.getLogger(__name__)
 
@@ -164,6 +164,10 @@ class ReportGenerator:
             "difficulty_class": DIFFICULTY_CLASSES.get(
                 analysis.difficulty, "badge-difficulty-mid"
             ),
+            "project_type_label": PROJECT_TYPE_LABELS_CN.get(
+                analysis.project_type, analysis.project_type
+            ),
+            "source_line": source_display(repo),
             "intro_html": render_markdown(analysis.detailed_intro),
             "archive_url": self.archive_index_url,
             "from_backlog": project.from_backlog,
@@ -215,6 +219,8 @@ class ReportGenerator:
             f"- **Topics**: {', '.join(repo.topics) or '—'}",
             f"- **推荐指数**: {stars} ({analysis.rating}/5)",
             f"- **上手难度**: {analysis.difficulty}",
+            f"- **类型**: {PROJECT_TYPE_LABELS_CN.get(analysis.project_type, analysis.project_type)}",
+            f"- **发现来源**: {source_display(repo)}",
             f"- **综合评分**: **{analysis.scores.total}/100**",
             "",
             "## 评分详情",

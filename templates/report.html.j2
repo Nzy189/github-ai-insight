@@ -336,6 +336,7 @@ section { margin-bottom: 48px; }
 .badge-difficulty-low  { background: rgba(34,197,94,0.15);  color: #4ADE80; }
 .badge-difficulty-mid  { background: rgba(245,158,11,0.15); color: #FBBF24; }
 .badge-difficulty-high { background: rgba(239,68,68,0.15);  color: #F87171; }
+.badge-type            { background: rgba(59,130,246,0.15); color: #60A5FA; }
 .badge-topic {
   background: var(--color-surface-elevated);
   color: var(--color-text-secondary);
@@ -608,6 +609,8 @@ footer a:hover { color: var(--color-accent-hover); }
           <span class="verdict-rating" aria-hidden="true">{{ analysis.rating }}/5</span>
           <span class="badge {{ difficulty_class }}"
                 aria-label="上手难度 {{ difficulty_label }}">{{ difficulty_label }}</span>
+          <span class="badge badge-type"
+                aria-label="项目类型 {{ project_type_label }}">{{ project_type_label }}</span>
         </div>
         {% if analysis.rating_reason %}
         <p class="hero-verdict-reason">{{ analysis.rating_reason }}</p>
@@ -681,6 +684,7 @@ footer a:hover { color: var(--color-accent-hover); }
       <table class="meta-table">
         <tbody>
           <tr><th>仓库</th><td>{{ repo.full_name }}</td></tr>
+          <tr><th>发现来源</th><td style="font-family: var(--font-sans); text-align: left;">{{ source_line }}</td></tr>
           <tr><th>Star</th><td>{{ '{:,}'.format(repo.stars) }}</td></tr>
           <tr><th>Fork</th><td>{{ '{:,}'.format(repo.forks) }}</td></tr>
           <tr><th>Open Issues</th><td>{{ '{:,}'.format(repo.open_issues) }}</td></tr>

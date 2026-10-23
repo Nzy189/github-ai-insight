@@ -14,6 +14,7 @@ from typing import Any, Iterable, Sequence
 
 import requests
 
+from maturity import RepoSignals
 from models import Repo
 
 LOGGER = logging.getLogger(__name__)
@@ -32,11 +33,15 @@ class SearchChannel:
 
       新生：窗口窄、门槛低 —— 抓刚出生的
       新星：窗口宽、门槛高 —— 抓已经被市场验证、但我们错过了的
+
+    source_key 是通道的机器标识（newborn/rising），写进 Repo.source，
+    供报告页展示「发现来源」与外部信号合并时判断优先级。
     """
 
     name: str
     days: int
     min_stars: int
+    source_key: str = ""
 USER_AGENT = "github-ai-insight/1.0"
 RETRY_BACKOFF = (5, 15)  # 秒，指数退避
 
@@ -230,6 +235,9 @@ class GitHubClient:
                 failed += 1
                 last_error = exc
                 continue
+            if channel.source_key:
+                for repo in repos:
+                    repo.source = channel.source_key
             LOGGER.info("通道「%s」得到 %d 个仓库", channel.name, len(repos))
             per_channel.append(repos)
 
@@ -257,6 +265,70 @@ class GitHubClient:
             LOGGER.debug("README 截断 %s: %d -> %d 字符", full_name, len(text), max_chars)
             text = text[:max_chars] + "\n\n...(README 已截断)"
         return text
+
+    def get_json(self, url: str, *, params: dict[str, Any] | None = None) -> Any:
+        """公开的 GET + JSON 封装，供抓取通道等外部模块复用。"""
+        return self._get(url, params=params).json()
+
+    def fetch_repo_metadata(self, full_names: Sequence[str]) -> list[Repo]:
+        """按全名批量拉仓库元数据，构造 Repo 对象。
+
+        HN / 人类精选通道只有仓库名（帖子链接 / markdown 里的链接），
+        star、fork、pushed_at 这些字段要靠这里补齐 —— 没有它们，
+        成熟度公式与 LLM 分析都无从谈起。单个仓库失败跳过不阻断。
+        """
+        repos: list[Repo] = []
+        for full_name in full_names:
+            try:
+                resp = self._get(f"{API_ROOT}/repos/{full_name}")
+            except GitHubError as exc:
+                LOGGER.warning("仓库元数据获取失败 %s: %s", full_name, exc)
+                continue
+            repo = Repo.from_api(resp.json())
+            if repo.full_name:
+                repos.append(repo)
+            else:
+                LOGGER.warning("仓库元数据缺少 full_name，跳过: %s", full_name)
+        return repos
+
+    def fetch_repo_signals(self, full_name: str) -> RepoSignals:
+        """拉成熟度公式需要的额外客观信号：贡献者数 + 最新 release。
+
+        各 1 次请求，只对进入最终候选名单的项目调用（每天 ≤ 候选数 × 2 次）。
+        任一项失败返回 None —— 公式对 None 取中性分，不惩罚网络抖动。
+        releases/latest 的 404 是「没发过版」的正常情况，不能走会抛
+        异常的 _get，单独处理。
+        """
+        contributors: int | None = None
+        release_at: str | None = None
+
+        try:
+            resp = self._get(
+                f"{API_ROOT}/repos/{full_name}/contributors",
+                params={"per_page": 100, "anon": "true"},
+            )
+            data = resp.json()
+            if isinstance(data, list):
+                contributors = len(data)
+        except GitHubError as exc:
+            LOGGER.warning("贡献者获取失败 %s: %s", full_name, exc)
+
+        try:
+            resp = self.session.get(
+                f"{API_ROOT}/repos/{full_name}/releases/latest",
+                headers=self._headers(),
+                timeout=self.timeout,
+            )
+            if resp.ok:
+                release_at = str(resp.json().get("published_at") or "") or None
+            elif resp.status_code != 404:
+                LOGGER.warning(
+                    "最新 release 获取失败 %s: HTTP %s", full_name, resp.status_code
+                )
+        except requests.RequestException as exc:
+            LOGGER.warning("最新 release 获取失败 %s: %s", full_name, exc)
+
+        return RepoSignals(contributors=contributors, latest_release_at=release_at)
 
     def repo_exists(self, full_name: str) -> bool:
         """确认仓库还在（没被删除或改名）。

@@ -13,7 +13,7 @@ from datetime import date
 import requests
 
 from config import SCORE_LABELS_CN
-from models import AnalyzedProject
+from models import AnalyzedProject, source_display
 
 LOGGER = logging.getLogger(__name__)
 
@@ -68,12 +68,16 @@ def build_markdown(project: AnalyzedProject, report_date: date) -> str:
 
     parts += [
         f"📊 **综合评分**: <font color=\"info\">{analysis.scores.total}</font>/100",
-        f"- {SCORE_LABELS_CN['utility']} {scores['utility']} | "
-        f"{SCORE_LABELS_CN['problem_solving']} {scores['problem_solving']}",
-        f"- {SCORE_LABELS_CN['popularity']} {scores['popularity']} | "
-        f"{SCORE_LABELS_CN['nas_usability']} {scores['nas_usability']}",
+        f"- {SCORE_LABELS_CN['career_value']} {scores['career_value']} | "
+        f"{SCORE_LABELS_CN['awareness']} {scores['awareness']}",
+        f"- {SCORE_LABELS_CN['maturity']} {scores['maturity']} | "
+        f"{SCORE_LABELS_CN['utility']} {scores['utility']}",
         "",
     ]
+
+    source_line = source_display(repo)
+    if source_line:
+        parts += [f"🔍 **发现来源**: {source_line}", ""]
 
     if analysis.degraded:
         parts += [

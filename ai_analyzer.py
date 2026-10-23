@@ -13,6 +13,7 @@ from typing import Any
 
 import requests
 
+from maturity import RepoSignals, compute_maturity
 from models import Analysis, AnalyzedProject, Repo, Scores, Tldr
 
 LOGGER = logging.getLogger(__name__)
@@ -20,8 +21,13 @@ LOGGER = logging.getLogger(__name__)
 RETRY_BACKOFF = (5, 15)
 _JSON_FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
 _VALID_DIFFICULTY = {"low", "medium", "high"}
+_VALID_PROJECT_TYPES = {"tool", "framework", "demo_stunt", "learning_resource", "platform"}
 
-SYSTEM_PROMPT = """你是一位资深的开源技术分析师，专门为自托管 NAS 用户评估 GitHub 上的 AI/LLM 开源项目。
+SYSTEM_PROMPT = """你是一位资深的 AI 解决方案架构师，为一位云与 AI 交付背景、
+正在向 Applied AI / Solution 方向发展的从业者评估 GitHub 上的 AI/LLM 开源项目。
+他关心的「有用」是两件事：这个项目对他的职业（做方案、面试、简历）有没有参考价值，
+以及它是不是值得知道的行业动态。他不需要你迎合热度 —— 被围观的项目他自己在
+GitHub 上也看得见，他需要你判断的是「这东西值得他花时间吗」。
 你的输出必须是**严格的 JSON**，不要包含任何 JSON 之外的解释文字，不要使用 Markdown 代码块包裹。"""
 
 USER_PROMPT_TEMPLATE = """请分析以下 GitHub 项目，并按指定 JSON 格式输出评估结果。
@@ -37,6 +43,15 @@ USER_PROMPT_TEMPLATE = """请分析以下 GitHub 项目，并按指定 JSON 格�
 - 创建时间: {created_at}
 - 最后提交: {pushed_at}
 - 是否已归档: {archived}
+
+## 客观信号（GitHub API 实测，非猜测）
+- 贡献者数: {contributors}
+- 最新 release: {latest_release}
+- fork/star 比: {fork_ratio}
+- 未解决 issue 数: {open_issues}
+
+## 发现来源
+{source_line}
 
 ## README（可能已截断）
 {readme}
@@ -58,21 +73,41 @@ USER_PROMPT_TEMPLATE = """请分析以下 GitHub 项目，并按指定 JSON 格�
   "rating": 1到5的整数,
   "rating_reason": "推荐或不推荐的理由，60 字以内",
   "detailed_intro": "面向普通用户的详细介绍，400-700 字。见下方"详细介绍的写法"，必须分段",
+  "project_type": "tool | framework | demo_stunt | learning_resource | platform 五选一，见下方"项目类型判定"",
   "obsolete": true 或 false（布尔值，见下方"老掉牙判定"）,
   "obsolete_reason": "判为 true 时给出具体理由，30 字以内；判 false 时留空字符串",
   "scores": {{
-    "utility": 0到100的整数,
-    "problem_solving": 0到100的整数,
-    "popularity": 0到100的整数,
-    "nas_usability": 0到100的整数
+    "career_value": 0到100的整数,
+    "awareness": 0到100的整数,
+    "utility": 0到100的整数
   }}
 }}
 
 ## 评分标准
-- utility（实用性）: 是否解决实际工程问题、功能完整度
-- problem_solving（解决问题能力）: 痛点明确性、方案可行性
-- popularity（受欢迎程度）: Star 数与近期增长趋势，结合项目年龄判断
-- nas_usability（NAS 可用性）: 是否提供 Docker 镜像/compose、资源占用是否适合家用 NAS（无独显、内存有限）
+成熟度（maturity）不由你打分 —— 它由上面「客观信号」按确定性公式计算。
+你只打下面三维：
+
+- career_value（职业参考价值）: 对做 AI 方案、面试、简历的从业者有多大参考价值。
+  能直接落地到交付方案里的工具拿高分；能借鉴的架构模式拿中高分；
+  纯炫技、无法落地到任何实际方案的低分。
+  判的时候想一个具体问题：「他下周见客户做方案，这个项目用得上吗？用不上的话，
+  面试聊起这个方向时它能当论据吗？」两个都不沾，给低分。
+- awareness（视野价值）: 是否代表行业值得知道的动态、新范式、重要发布。
+  开创性的工作拿高分；跟风复现、换个模型名字再实现一遍的低分。
+- utility（功能完整度）: 是能装来用的成品，还是半成品/概念验证。
+  看安装步骤是否完整、有没有文档与示例、别人能不能照着跑起来。
+
+## 项目类型判定（project_type）
+
+- tool: 能装来用的成品工具，解决具体问题
+- framework: 供开发者在其上构建的框架/库/引擎
+- demo_stunt: 炫技演示、概念验证、论文复现 —— 围观价值大于使用价值
+- learning_resource: 教程、课程、awesome 清单、面试题集
+- platform: 平台级服务（通常要集群或商业组件才跑得起来）
+
+判 demo_stunt 不等于判死刑：它的价值在 awareness 维度体现，
+但 career_value 应该如实给低分。反过来，一个能用的工具哪怕朴素，
+career_value 也不该因为「不够酷」而压分。
 
 ## 老掉牙判定（obsolete）
 
@@ -146,23 +181,12 @@ class FatalLLMError(LLMError):
 # ---------------------------------------------------------------- 降级评分
 
 
-def heuristic_popularity(stars: int) -> int:
-    """无 LLM 时按 star 数粗略估算受欢迎程度。"""
-    if stars >= 10_000:
-        return 95
-    if stars >= 3_000:
-        return 85
-    if stars >= 1_000:
-        return 75
-    if stars >= 300:
-        return 65
-    if stars >= 100:
-        return 55
-    return 45
-
-
-def build_degraded_analysis(repo: Repo, reason: str) -> Analysis:
-    """PRD §6.1: 用 GitHub description 兜底，评分置 50（受欢迎度按 star 估算）。"""
+def build_degraded_analysis(repo: Repo, reason: str,
+                            signals: "RepoSignals | None" = None) -> Analysis:
+    """LLM 不可用时的兜底。三维 LLM 评分置 50 占位；
+    maturity 是确定性公式，不依赖 LLM —— 降级时照样按实计算，
+    这是唯一在降级报告里仍然可信的分数。
+    """
     one_liner = repo.description.strip() or f"{repo.repo_name} — GitHub 上的 AI 开源项目"
     highlights = [f"主语言: {repo.language or '未知'}", f"Star 数: {repo.stars}"]
     if repo.topics:
@@ -171,7 +195,7 @@ def build_degraded_analysis(repo: Repo, reason: str) -> Analysis:
     return Analysis(
         one_liner=one_liner,
         highlights=highlights,
-        target_audience="AI / LLM 方向的开发者与自托管爱好者",
+        target_audience="AI / LLM 方向的从业者",
         difficulty="medium",
         rating=3,
         rating_reason="AI 分析不可用，本条为 GitHub 元数据兜底摘要，建议自行查看仓库。",
@@ -183,10 +207,10 @@ def build_degraded_analysis(repo: Repo, reason: str) -> Analysis:
             f"官方描述：{repo.description or '（该仓库未填写描述）'}"
         ),
         scores=Scores(
+            career_value=50,
+            awareness=50,
+            maturity=compute_maturity(repo, signals),
             utility=50,
-            problem_solving=50,
-            popularity=heuristic_popularity(repo.stars),
-            nas_usability=50,
         ),
         tldr=Tldr(
             pain=repo.description.strip() or "该仓库未填写描述",
@@ -301,8 +325,15 @@ def _as_verdict(raw: Any) -> bool:
     return False
 
 
-def normalize_analysis(payload: dict[str, Any], repo: Repo) -> Analysis:
-    """把 LLM 的 JSON 规整成 Analysis，越界值一律夹紧而不是报错。"""
+def normalize_analysis(payload: dict[str, Any], repo: Repo,
+                       *, signals: RepoSignals | None = None,
+                       maturity: int | None = None) -> Analysis:
+    """把 LLM 的 JSON 规整成 Analysis，越界值一律夹紧而不是报错。
+
+    maturity 不从 payload 读（LLM 不打这一维）：优先用外部传入的
+    客观信号计算。maturity 参数是给候补池还原用的 —— 那里存着
+    当初按真实信号算好的分数，重算反而会因为没有信号而错杀。
+    """
     raw_highlights = payload.get("highlights")
     if isinstance(raw_highlights, str):
         highlights = [h.strip(" -•\t") for h in raw_highlights.splitlines() if h.strip()]
@@ -316,16 +347,23 @@ def normalize_analysis(payload: dict[str, Any], repo: Repo) -> Analysis:
         LOGGER.warning("difficulty 非法 %r，回退 medium", payload.get("difficulty"))
         difficulty = "medium"
 
+    project_type = _as_str(payload.get("project_type")).lower()
+    if project_type not in _VALID_PROJECT_TYPES:
+        LOGGER.warning("project_type 非法 %r，回退 tool", payload.get("project_type"))
+        project_type = "tool"
+
     raw_scores = payload.get("scores")
     if not isinstance(raw_scores, dict):
         raw_scores = {}
     scores = Scores(
-        utility=_clamp_int(raw_scores.get("utility"), 0, 100, 50),
-        problem_solving=_clamp_int(raw_scores.get("problem_solving"), 0, 100, 50),
-        popularity=_clamp_int(
-            raw_scores.get("popularity"), 0, 100, heuristic_popularity(repo.stars)
+        career_value=_clamp_int(raw_scores.get("career_value"), 0, 100, 50),
+        awareness=_clamp_int(raw_scores.get("awareness"), 0, 100, 50),
+        maturity=(
+            _clamp_int(maturity, 0, 100, 50)
+            if maturity is not None
+            else compute_maturity(repo, signals)
         ),
-        nas_usability=_clamp_int(raw_scores.get("nas_usability"), 0, 100, 50),
+        utility=_clamp_int(raw_scores.get("utility"), 0, 100, 50),
     )
 
     obsolete = _as_verdict(payload.get("obsolete"))
@@ -338,6 +376,7 @@ def normalize_analysis(payload: dict[str, Any], repo: Repo) -> Analysis:
         highlights=highlights[:6],
         target_audience=_as_str(payload.get("target_audience")),
         difficulty=difficulty,  # type: ignore[arg-type]
+        project_type=project_type,  # type: ignore[arg-type]
         rating=_clamp_int(payload.get("rating"), 1, 5, 3),
         rating_reason=_as_str(payload.get("rating_reason")),
         detailed_intro=_as_str(payload.get("detailed_intro")) or _as_str(payload.get("one_liner")),
@@ -458,7 +497,44 @@ class AIAnalyzer:
     def __init__(self, client: LLMClient | None) -> None:
         self.client = client
 
-    def build_prompt(self, repo: Repo) -> str:
+    @staticmethod
+    def _format_source(repo: Repo) -> str:
+        """发现来源的人类可读描述。外部验证（HN 讨论 / 人类精选）
+        是评分的重要事实，必须让模型看见 —— 但只陈述事实，
+        不暗示「被推荐过所以给高分」，判断仍交给评分标准。"""
+        sig = repo.external_signals
+        parts: list[str] = []
+        if sig.get("hn_points"):
+            parts.append(
+                f"Hacker News 讨论（{sig['hn_points']} 分 / "
+                f"{sig.get('hn_comments', 0)} 条评论）：{sig.get('hn_title', '')}"
+            )
+        if sig.get("curated_by"):
+            parts.append(f"人类精选清单收录：{sig['curated_by']}")
+        if not parts:
+            parts.append({
+                "newborn": "GitHub 近期新项目（按 star 发现）",
+                "rising": "GitHub 晚熟项目（按 star 发现）",
+            }.get(repo.source, "GitHub 搜索"))
+        return "；".join(parts)
+
+    @staticmethod
+    def _format_signals(repo: Repo, signals: RepoSignals | None) -> dict[str, str]:
+        if signals is None:
+            return {
+                "contributors": "未知（获取失败）",
+                "latest_release": "未知（获取失败）",
+                "fork_ratio": f"{repo.forks / repo.stars:.4f}" if repo.stars else "无 star",
+            }
+        return {
+            "contributors": str(signals.contributors)
+            if signals.contributors is not None else "未知（获取失败）",
+            "latest_release": signals.latest_release_at or "从未发过 release",
+            "fork_ratio": f"{repo.forks / repo.stars:.4f}" if repo.stars else "无 star",
+        }
+
+    def build_prompt(self, repo: Repo, signals: RepoSignals | None = None) -> str:
+        sig = self._format_signals(repo, signals)
         return USER_PROMPT_TEMPLATE.format(
             full_name=repo.full_name,
             html_url=repo.html_url,
@@ -470,30 +546,35 @@ class AIAnalyzer:
             created_at=repo.created_at or "未知",
             pushed_at=repo.pushed_at or "未知",
             archived="是" if repo.archived else "否",
+            contributors=sig["contributors"],
+            latest_release=sig["latest_release"],
+            fork_ratio=sig["fork_ratio"],
+            open_issues=repo.open_issues,
+            source_line=self._format_source(repo),
             readme=repo.readme or "（未能获取 README）",
         )
 
-    def analyze(self, repo: Repo) -> Analysis:
+    def analyze(self, repo: Repo, *, signals: RepoSignals | None = None) -> Analysis:
         """分析单个仓库。任何失败都降级而非抛出，保证流程不中断。"""
         if self.client is None:
-            return build_degraded_analysis(repo, "未配置 LLM 客户端")
+            return build_degraded_analysis(repo, "未配置 LLM 客户端", signals=signals)
 
         try:
-            raw = self.client.complete(SYSTEM_PROMPT, self.build_prompt(repo))
+            raw = self.client.complete(SYSTEM_PROMPT, self.build_prompt(repo, signals))
         except FatalLLMError as exc:
             LOGGER.error("LLM 致命错误，全部降级: %s", exc)
-            return build_degraded_analysis(repo, str(exc))
+            return build_degraded_analysis(repo, str(exc), signals=signals)
         except LLMError as exc:
             LOGGER.error("LLM 调用失败 %s: %s", repo.full_name, exc)
-            return build_degraded_analysis(repo, str(exc))
+            return build_degraded_analysis(repo, str(exc), signals=signals)
 
         try:
             payload = extract_json(raw)
         except ValueError as exc:
             LOGGER.error("LLM 输出解析失败 %s: %s", repo.full_name, exc)
-            return build_degraded_analysis(repo, "LLM 返回内容非 JSON")
+            return build_degraded_analysis(repo, "LLM 返回内容非 JSON", signals=signals)
 
-        analysis = normalize_analysis(payload, repo)
+        analysis = normalize_analysis(payload, repo, signals=signals)
 
         # 质量告警：整段不分段的正文在手机上是一堵字墙，违反 DESIGN.md 的留白原则。
         # 不自动改写（拆句子容易拆坏），只提示 —— 频繁出现就该调 Prompt 或换模型。
@@ -517,11 +598,19 @@ class AIAnalyzer:
     def model_name(self) -> str:
         return getattr(self.client, "model", "") if self.client else ""
 
-    def analyze_all(self, repos: list[Repo]) -> list[AnalyzedProject]:
+    def analyze_all(
+        self,
+        repos: list[Repo],
+        *,
+        signals_by_repo: dict[str, RepoSignals] | None = None,
+    ) -> list[AnalyzedProject]:
+        signals_by_repo = signals_by_repo or {}
         return [
             AnalyzedProject(
                 repo=repo,
-                analysis=self.analyze(repo),
+                analysis=self.analyze(
+                    repo, signals=signals_by_repo.get(repo.full_name)
+                ),
                 llm_model=self.model_name,
             )
             for repo in repos
@@ -548,9 +637,18 @@ def restore_from_backlog(row: dict[str, Any]) -> AnalyzedProject | None:
     if not isinstance(payload, dict):
         payload = {}
 
+    # 当初入库时按真实信号算好的 maturity 直接沿用 ——
+    # 此时没有信号可重算，重算只会因为字段缺失而错杀好项目。
+    stored_scores = payload.get("scores")
+    stored_maturity = (
+        stored_scores.get("maturity")
+        if isinstance(stored_scores, dict)
+        else None
+    )
+
     return AnalyzedProject(
         repo=repo,
-        analysis=normalize_analysis(payload, repo),
+        analysis=normalize_analysis(payload, repo, maturity=stored_maturity),
         from_backlog=True,
         backlog_analyzed_at=str(row.get("fetched_at") or "")[:10],
         # 保留当初给出这份分析的模型，不要冒充成现在配置的那个

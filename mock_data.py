@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from maturity import RepoSignals
 from models import Repo
 
 LOGGER = logging.getLogger(__name__)
@@ -133,7 +135,8 @@ MOCK_LLM_RESPONSES: dict[str, str] = {
             "调试体验比裸写脚本舒服太多。\n\n"
             "**一句话：如果你有一台闲置的 NAS，又想认真玩一下多智能体，这个项目值得你今晚就 clone 下来。**"
         ),
-        scores={"utility": 92, "problem_solving": 88, "popularity": 86, "nas_usability": 95},
+        scores={"career_value": 92, "awareness": 78, "utility": 88},
+        project_type="framework",
     ),
     "quietlabs/ragfoundry": _payload(
         one_liner="用拖拽的方式搭 RAG 流水线，省掉反复调参写胶水代码的时间",
@@ -163,7 +166,8 @@ MOCK_LLM_RESPONSES: dict[str, str] = {
             "**适合什么人**：正在做 RAG 原型、需要快速对比几套方案的团队。"
             "如果你的需求已经很确定、只需要一条固定链路，那直接写代码可能更省事。"
         ),
-        scores={"utility": 84, "problem_solving": 82, "popularity": 74, "nas_usability": 68},
+        scores={"career_value": 84, "awareness": 66, "utility": 82},
+        project_type="tool",
     ),
     # 带 Markdown 代码块包裹 —— 测试 JSON 提取的容错
     "nano-tools/whisperbox": "```json\n"
@@ -195,7 +199,8 @@ MOCK_LLM_RESPONSES: dict[str, str] = {
             "small 模型大约 500MB，中文识别效果已经够用。\n\n"
             "**如果你的 NAS 里躺着一堆没整理过的录音，这个项目大概率能帮你把它们变成可搜索的文本。**"
         ),
-        scores={"utility": 80, "problem_solving": 78, "popularity": 70, "nas_usability": 92},
+        scores={"career_value": 74, "awareness": 62, "utility": 86},
+        project_type="tool",
     )
     + "\n```",
     # 非 JSON —— 测试降级分支
@@ -221,9 +226,43 @@ MOCK_LLM_RESPONSES: dict[str, str] = {
             "对个人开发者来说这套流程可能偏重，但如果团队里有三个以上的人在改同一批 prompt，"
             "它能省掉大量扯皮时间。"
         ),
-        scores={"utility": 120, "problem_solving": -5, "popularity": 62, "nas_usability": 55},
+        scores={"career_value": 120, "awareness": -5, "utility": 62},
+        project_type="framework",
     ),
 }
+
+
+# mock 版外部通道数据：让 --mock 的零网络链路也能覆盖
+# 「多通道合并 + 外部信号 + 验证加分」的完整路径。
+# ragfoundry 同时被搜索与 HN 命中 → 测信号合并与 source 升级；
+# whisperbox 被精选收录 → 测 curated 路径。
+from sources_curated import CuratedPick
+from sources_hn import HNStory
+
+MOCK_HN_STORIES = [
+    HNStory(
+        repo_full_name="quietlabs/ragfoundry",
+        points=128,
+        comments=57,
+        title="Show HN: RAGFoundry – Visual RAG pipeline builder",
+        url="https://github.com/quietlabs/ragfoundry",
+        object_id="mock-1",
+    ),
+]
+
+MOCK_CURATED_PICKS = [
+    CuratedPick(repo_full_name="nano-tools/whisperbox", curated_by="GitHubDaily"),
+]
+
+
+def mock_fetch_hn_repos(**_: Any) -> list[HNStory]:
+    LOGGER.info("[MOCK] HN 通道返回 %d 条假讨论", len(MOCK_HN_STORIES))
+    return list(MOCK_HN_STORIES)
+
+
+def mock_fetch_curated_repos(*_: Any, **__: Any) -> list[CuratedPick]:
+    LOGGER.info("[MOCK] 精选通道返回 %d 条假推荐", len(MOCK_CURATED_PICKS))
+    return list(MOCK_CURATED_PICKS)
 
 
 class MockGitHubClient:
@@ -252,6 +291,16 @@ class MockGitHubClient:
         要测"仓库已被删除"的分支，在测试里 monkeypatch 掉这个方法。
         """
         return True
+
+    def fetch_repo_metadata(self, full_names: list[str]) -> list[Repo]:
+        """按全名返回假仓库的【副本】—— HN/精选通道会改写 source 与
+        external_signals，不能污染搜索通道手里的同一批对象。"""
+        wanted = set(full_names)
+        return [replace(r) for r in self.repos if r.full_name in wanted]
+
+    def fetch_repo_signals(self, full_name: str) -> RepoSignals:  # noqa: ARG002
+        """假信号：多贡献者 + 近期有 release，让 maturity 落在高分段。"""
+        return RepoSignals(contributors=12, latest_release_at=_iso(14))
 
     def fetch_readme(self, full_name: str, *, max_chars: int = 24_000) -> str:
         for repo in self.repos:
@@ -290,7 +339,8 @@ class MockLLMClient:
             rating=3,
             rating_reason="mock 数据",
             detailed_intro="这是 mock 模式下的兜底介绍文本。",
-            scores={"utility": 50, "problem_solving": 50, "popularity": 50, "nas_usability": 50},
+            scores={"career_value": 50, "awareness": 50, "utility": 50},
+            project_type="tool",
         )
 
 

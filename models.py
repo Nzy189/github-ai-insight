@@ -14,6 +14,16 @@ from typing import Any, Literal
 from config import SCORE_WEIGHTS
 
 Difficulty = Literal["low", "medium", "high"]
+# 项目类型：区分「能拿来用」和「只能围观」
+ProjectType = Literal[
+    "tool",             # 能装来用的成品工具
+    "framework",        # 供开发者构建的框架/库
+    "demo_stunt",       # 炫技演示 / 概念验证 / 复现，围观价值大于使用价值
+    "learning_resource",# 教程、清单、课程、面试题集
+    "platform",         # 平台级服务（通常要集群 / 商业组件才跑得起来）
+]
+# 发现通道标识，与报告页「发现来源」展示对应
+Source = Literal["newborn", "rising", "curated", "hn"]
 Status = Literal[
     "pushed",    # 已推送
     "degraded",  # 用降级数据推送过（用户已经收到了，不再重复）
@@ -23,6 +33,31 @@ Status = Literal[
     "obsolete",  # 判定为老掉牙，一票否决。与 rejected 分开存，便于事后审计误杀
     "retry",     # 分析失败，允许下次重新抓来分析
 ]
+
+
+SOURCE_LABELS_CN: dict[str, str] = {
+    "newborn": "GitHub 新项目",
+    "rising": "GitHub 晚熟项目",
+    "curated": "人类精选清单",
+    "hn": "Hacker News",
+}
+
+
+def source_display(repo: "Repo") -> str:
+    """「发现来源」的人类可读展示 —— 回答「谁发现的它、谁验证过它」。
+
+    有外部验证信号（HN 讨论 / 精选收录）时优先展示它们，
+    这比「GitHub 搜索找到的」有信息量得多。
+    """
+    parts: list[str] = []
+    sig = repo.external_signals
+    if sig.get("hn_points"):
+        parts.append(f"Hacker News {sig['hn_points']} 分讨论")
+    if sig.get("curated_by"):
+        parts.append(f"精选收录：{sig['curated_by']}")
+    if not parts:
+        parts.append(SOURCE_LABELS_CN.get(repo.source, "GitHub 搜索"))
+    return " · ".join(parts)
 
 
 @dataclass(slots=True)
@@ -43,6 +78,13 @@ class Repo:
     readme: str = ""
     # 作者本人已把仓库归档 —— 唯一无需模型判断的「老掉牙」硬信号。
     archived: bool = False
+    # 发现通道（newborn/rising/curated/hn）。同一仓库被多条通道命中时
+    # 取首个通道，外部信号合并进 external_signals。
+    source: str = ""
+    # 外部验证信号：hn_points / hn_comments / hn_title / curated_by。
+    # 「被 GitHub 围观」不算 —— star 已折算进成熟度；这里只存
+    # 人类编辑精选、社区讨论这类「有人真拿它说事」的证据。
+    external_signals: dict[str, Any] = field(default_factory=dict)
 
     @property
     def slug(self) -> str:
@@ -64,6 +106,10 @@ class Repo:
         except (json.JSONDecodeError, TypeError):
             topics = []
         full_name = row.get("repo_name") or ""
+        try:
+            external = json.loads(row.get("external_signals") or "{}")
+        except (json.JSONDecodeError, TypeError):
+            external = {}
         return cls(
             full_name=full_name,
             html_url=row.get("repo_url") or f"https://github.com/{full_name}",
@@ -71,7 +117,13 @@ class Repo:
             language=row.get("language") or "",
             topics=topics if isinstance(topics, list) else [],
             stars=int(row.get("stars") or 0),
+            forks=int(row.get("forks") or 0),
+            open_issues=int(row.get("open_issues") or 0),
+            created_at=str(row.get("repo_created_at") or ""),
+            pushed_at=str(row.get("repo_pushed_at") or ""),
             owner=full_name.split("/")[0] if "/" in full_name else "",
+            source=str(row.get("source") or ""),
+            external_signals=external if isinstance(external, dict) else {},
         )
 
     @classmethod
@@ -95,17 +147,20 @@ class Repo:
 
 @dataclass(slots=True)
 class Scores:
+    """四维评分。maturity 由确定性公式计算（maturity.py），
+    其余三维由 LLM 判断 —— 各管各的，不互相兜底。"""
+
+    career_value: int = 50
+    awareness: int = 50
+    maturity: int = 50
     utility: int = 50
-    problem_solving: int = 50
-    popularity: int = 50
-    nas_usability: int = 50
 
     def as_dict(self) -> dict[str, int]:
         return {
+            "career_value": self.career_value,
+            "awareness": self.awareness,
+            "maturity": self.maturity,
             "utility": self.utility,
-            "problem_solving": self.problem_solving,
-            "popularity": self.popularity,
-            "nas_usability": self.nas_usability,
         }
 
     @property
@@ -147,6 +202,10 @@ class Analysis:
     detailed_intro: str = ""
     scores: Scores = field(default_factory=Scores)
     tldr: Tldr = field(default_factory=Tldr)
+    # 项目类型标签。与 obsolete 否决位独立：demo_stunt 不被否决，
+    # 它在 career_value 上自然拿低分；标签的价值是让读者一眼知道
+    # 「这是能用的东西还是值得围观的东西」。
+    project_type: ProjectType = "tool"
     # 老掉牙一票否决。默认 False —— 字段缺失、解析失败、走降级，
     # 都不构成「判死」的依据，绝不能替没做过的判断下结论。
     obsolete: bool = False
@@ -166,6 +225,7 @@ class Analysis:
             "rating_reason": self.rating_reason,
             "detailed_intro": self.detailed_intro,
             "scores": self.scores.as_dict(),
+            "project_type": self.project_type,
             "obsolete": self.obsolete,
             "obsolete_reason": self.obsolete_reason,
         }
@@ -189,8 +249,24 @@ class AnalyzedProject:
     llm_model: str = ""
 
     @property
+    def validation_bonus(self) -> float:
+        """外部验证加分：HN 入选 +5，人类精选 +5。
+
+        这是「有人真拿它说事」的奖励，与「被 GitHub 围观」刻意区分 ——
+        star 已折算进成熟度，围观不重复计分。上限 10 由两个来源
+        天然封顶，min 只是给未来新增来源留的保险。
+        """
+        sig = self.repo.external_signals
+        bonus = 0.0
+        if sig.get("hn_points"):
+            bonus += 5.0
+        if sig.get("curated_by"):
+            bonus += 5.0
+        return min(bonus, 10.0)
+
+    @property
     def total_score(self) -> float:
-        return self.analysis.scores.total
+        return round(self.analysis.scores.total + self.validation_bonus, 1)
 
     def to_db_row(self) -> dict[str, Any]:
         return {
@@ -200,6 +276,10 @@ class AnalyzedProject:
             "language": self.repo.language,
             "topics": json.dumps(self.repo.topics, ensure_ascii=False),
             "stars": self.repo.stars,
+            "forks": self.repo.forks,
+            "open_issues": self.repo.open_issues,
+            "repo_created_at": self.repo.created_at,
+            "repo_pushed_at": self.repo.pushed_at,
             "ai_summary": self.analysis.raw_json or json.dumps(
                 self.analysis.as_dict(), ensure_ascii=False
             ),
@@ -211,6 +291,11 @@ class AnalyzedProject:
             "report_url": self.report_url,
             "from_backlog": int(self.from_backlog),
             "llm_model": self.llm_model,
+            "source": self.repo.source,
+            "project_type": self.analysis.project_type,
+            "external_signals": json.dumps(
+                self.repo.external_signals, ensure_ascii=False
+            ),
             "status": self.status,
             "error_message": self.error_message,
         }
