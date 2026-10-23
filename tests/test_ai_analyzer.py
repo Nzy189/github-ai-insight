@@ -10,11 +10,11 @@ from ai_analyzer import (
     LLMError,
     build_degraded_analysis,
     extract_json,
-    heuristic_popularity,
     normalize_analysis,
     normalize_tldr,
     pick_winner,
 )
+from maturity import RepoSignals, compute_maturity
 from models import Analysis, AnalyzedProject, Repo, Scores, Tldr
 
 GOOD = {
@@ -25,7 +25,8 @@ GOOD = {
     "rating": 5,
     "rating_reason": "好用",
     "detailed_intro": "详细介绍",
-    "scores": {"utility": 90, "problem_solving": 80, "popularity": 70, "nas_usability": 60},
+    "project_type": "framework",
+    "scores": {"career_value": 90, "awareness": 80, "utility": 60},
 }
 
 
@@ -58,7 +59,10 @@ class TestNormalize:
         assert a.one_liner == "一句话"
         assert a.difficulty == "low"
         assert a.rating == 5
-        assert a.scores.total == pytest.approx(79.0)
+        assert a.project_type == "framework"
+        # maturity 由公式计算，不来自 payload —— 期望值跟着公式走
+        expected = 90 * 0.30 + 80 * 0.25 + compute_maturity(repo) * 0.25 + 60 * 0.20
+        assert a.scores.total == pytest.approx(expected)
         assert a.degraded is False
 
     @pytest.mark.parametrize("raw,expected", [(9, 5), (0, 1), (-3, 1), ("4", 4), (None, 3), ("x", 3)])
@@ -87,8 +91,11 @@ class TestNormalize:
 
     def test_missing_scores_defaults(self, repo):
         a = normalize_analysis({k: v for k, v in GOOD.items() if k != "scores"}, repo)
+        assert a.scores.career_value == 50
+        assert a.scores.awareness == 50
         assert a.scores.utility == 50
-        assert a.scores.popularity == heuristic_popularity(repo.stars)
+        # maturity 永远有值 —— 它不依赖 LLM
+        assert a.scores.maturity == compute_maturity(repo)
 
     def test_empty_one_liner_falls_back_to_description(self, repo):
         a = normalize_analysis({**GOOD, "one_liner": ""}, repo)
@@ -105,18 +112,37 @@ class TestDegraded:
         assert a.degraded is True
         assert a.one_liner == repo.description
         assert "API Key 无效" in a.degrade_reason
+        assert a.scores.career_value == 50
+        assert a.scores.awareness == 50
         assert a.scores.utility == 50
-        assert a.scores.problem_solving == 50
-        assert a.scores.nas_usability == 50
+
+    def test_degraded_maturity_still_computed(self, repo):
+        """maturity 是确定性公式，不依赖 LLM —— 降级时也按实计算，
+        这是降级报告里唯一仍然可信的分数。"""
+        a = build_degraded_analysis(repo, "超时")
+        assert a.scores.maturity == compute_maturity(repo)
 
     def test_handles_empty_description(self):
         repo = Repo(full_name="a/b", html_url="u", description="")
         a = build_degraded_analysis(repo, "reason")
         assert a.one_liner
 
-    @pytest.mark.parametrize("stars,low,high", [(0, 40, 50), (500, 60, 70), (50000, 90, 100)])
-    def test_popularity_heuristic_monotonic(self, stars, low, high):
-        assert low <= heuristic_popularity(stars) <= high
+
+class TestProjectType:
+    """类型标签 —— demo/stunt 不再一票否决，靠标签 + career_value 低分自然落败。"""
+
+    @pytest.mark.parametrize("ptype", ["tool", "framework", "demo_stunt", "learning_resource", "platform"])
+    def test_valid_types_pass_through(self, repo, ptype):
+        a = normalize_analysis({**GOOD, "project_type": ptype}, repo)
+        assert a.project_type == ptype
+
+    @pytest.mark.parametrize("bad", ["", None, "library", "TOOL", 42, "demo-stunt"])
+    def test_bad_type_falls_back_to_tool(self, repo, bad):
+        assert normalize_analysis({**GOOD, "project_type": bad}, repo).project_type == "tool"
+
+    def test_missing_type_falls_back_to_tool(self, repo):
+        payload = {k: v for k, v in GOOD.items() if k != "project_type"}
+        assert normalize_analysis(payload, repo).project_type == "tool"
 
 
 class _StubLLM:

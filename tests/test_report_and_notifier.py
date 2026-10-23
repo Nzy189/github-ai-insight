@@ -159,8 +159,20 @@ class TestArchive:
         md = generator.build_markdown(project, REPORT_DATE)
         assert f"# {project.repo.full_name}" in md
         assert project.analysis.one_liner in md
-        assert "| 实用性 | 35% | 90 |" in md
+        assert "| 职业参考价值 | 30% | 90 |" in md
         assert "★★★★☆" in md
+
+    def test_new_fields_in_outputs(self, generator, project):
+        """类型徽章 + 发现来源 —— 报告页必须回答「这是哪类东西、谁发现的它」。"""
+        project.analysis.project_type = "demo_stunt"
+        project.repo.source = "hn"
+        project.repo.external_signals = {"hn_points": 328, "hn_comments": 156}
+        html = generator.render_html(project, REPORT_DATE)
+        assert "炫技演示" in html
+        assert "Hacker News 328 分讨论" in html
+        md = generator.build_markdown(project, REPORT_DATE)
+        assert "**类型**: 炫技演示" in md
+        assert "**发现来源**: Hacker News 328 分讨论" in md
 
     def test_degraded_note(self, generator, project):
         project.analysis.degraded = True
@@ -392,9 +404,9 @@ class TestSectionOrder:
 
     def test_score_lines_carry_weight_and_value(self, generator, project):
         html = generator.render_html(project, REPORT_DATE)
-        for token in ("35%", "30%", "25%", "10%"):
+        for token in ("30%", "25%", "20%"):
             assert token in html
-        assert "width: 90%" in html  # utility=90 in the fixture
+        assert "width: 60%" in html  # utility=60 in the fixture
 
     def test_target_audience_moved_into_highlights(self, generator, project):
         html = generator.render_html(project, REPORT_DATE)

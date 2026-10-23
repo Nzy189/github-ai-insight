@@ -2,9 +2,11 @@
 
 **English** | [简体中文](README.md)
 
-> A Dockerised automation service that runs on a home NAS. Every day it searches GitHub for
-> trending AI/LLM open-source projects, has an LLM analyse and score them, picks the highest
-> scorer, renders a dark-theme HTML report, and pushes it to a WeChat Work group bot.
+> A Dockerised automation service that runs on a home NAS. Every day it discovers AI/LLM
+> open-source projects through four channels — GitHub trends, Hacker News discussions, and
+> human-curated lists (GitHubDaily / HelloGitHub / ruanyf's weekly) — has an LLM analyse them
+> alongside hard GitHub signals, picks the highest scorer, renders a dark-theme HTML report,
+> and pushes it to a WeChat Work group bot.
 
 > **Note on language.** The service itself produces Chinese output — reports, push messages
 > and the LLM prompts are all written in Chinese. This English README documents the design
@@ -60,29 +62,66 @@ you finding out the next day via a fully degraded report.
 ## How it works
 
 ```
-GitHub Search API  →  SQLite dedup  →  LLM analysis  →  pick top score  →  HTML + push + archive
-  newborn + rising     by full_name    structured JSON   today ∪ backlog
-  interleaved          skip if seen    4-dimension score
+4 discovery channels  →  SQLite dedup  →  hard signals  →  LLM analysis  →  pick top score  →  HTML + push + archive
+newborn + rising         by full_name    contributors      structured JSON   today ∪ backlog
+curated + HN community   skip if seen    + releases        3 dims + type     (incl. validation bonus)
+interleaved sampling
 ```
 
-**Score weights**: utility 35% · problem-solving 30% · popularity 25% · NAS usability 10%
+**Score weights**: career value 30% · awareness 25% · maturity 25% · utility 20%
 
-### Two search channels
+### Four discovery channels
 
 GitHub Search can only filter on `created` — there is **no "recently gaining stars" filter**.
 With a single narrow window, a project created two months ago that now has tens of thousands
-of stars will never enter the candidate pool. It slid out of the window long ago; it is not
-ranked low, it is simply not in the result set.
+of stars will never enter the candidate pool. And relying on GitHub trends alone mostly
+surfaces hype-driven demo stunts. Hence four complementary channels:
 
-| Channel | Query | Catches |
+| Channel | Source | Catches | Cost |
+|---|---|---|---|
+| Newborn | `created:>=SEARCH_DAYS days stars:>=MIN_STARS` | Just-born projects | GitHub API |
+| Rising | `created:>=RISING_DAYS days stars:>=RISING_MIN_STARS` | Market-validated ones we missed | GitHub API |
+| Curated | GitHubDaily / HelloGitHub / ruanyf weekly archives | What human editors picked | free, no auth |
+| Community | HN Algolia API (posts ≥`HN_MIN_POINTS` in the last `HN_DAYS` days linking to GitHub) | What practitioners actually discussed | free, no auth |
+
+- The **curated** channel is the free equivalent of an X/Twitter signal: GitHubDaily is one of
+  the best-known GitHub-recommendation accounts on X, and its full archive lives on GitHub —
+  parsing the markdown is all it takes.
+- The **community** channel's points + comment counts are evidence that people actually used
+  and argued about the project — a different distribution from GitHub's spectator stars.
+- The four channels are **sampled alternately**, not merged and sorted by stars. Sorting would
+  let high-star giants permanently crowd out every other channel.
+- A repo hit by multiple channels is a stronger validation signal: external signals are merged,
+  and the report shows every source that found it.
+
+### What "useful" means here
+
+"Useful" = **career value** for an Applied AI / Solutions practitioner (can it go on the CV,
+be talked about in interviews, be borrowed into a solution design) + **awareness value**
+(is it an industry development worth knowing). The four scoring dimensions:
+
+| Dimension | Weight | Scored by |
 |---|---|---|
-| Newborn | `created:>=SEARCH_DAYS days stars:>=MIN_STARS` | Just-born projects |
-| Rising | `created:>=RISING_DAYS days stars:>=RISING_MIN_STARS` | Market-validated ones we missed |
+| Career value | 30% | LLM (persona: AI solutions architect) |
+| Awareness | 25% | LLM |
+| Maturity | 25% | **Deterministic formula**: contributors / release recency / commit recency / fork-star ratio |
+| Utility | 20% | LLM |
 
-The two channels are **sampled alternately**, not merged and sorted by stars. Sorting would let
-the giants from the rising channel permanently crowd out the newborn channel (projects a few
-days old typically have only tens of stars), quietly degrading "discover new projects" into
-"catch up on old ones". Set `RISING_ENABLED=false` to disable the second channel.
+Key design decisions:
+
+- **Maturity is not guessed by the LLM.** Demo projects tend to have the best-written READMEs,
+  and an LLM reading a README to judge "maturity" gets fooled. Releases and contributor counts
+  are hard evidence from the GitHub API that a stunt cannot fake. A few months after the hype
+  dies down, this dimension sinks accordingly.
+- **Hype is not a standalone bonus.** Stars fold into maturity; being picked up on HN or a
+  curated list adds a **+5 validation bonus per source** (capped at +10) — external validation
+  earns points, being watched does not.
+- **Demo stunts are labelled, not vetoed.** The LLM outputs a `project_type`
+  (tool / framework / demo stunt / learning resource / platform) shown as a badge on the report.
+  A stunt scores low on career value and loses to real tools naturally — its awareness value
+  survives in the label, and readers judge for themselves.
+- **NAS usability has left the scoring.** It is no longer a dimension; it survives as neutral
+  deployment facts in the report (the tldr "can I run it" line).
 
 ### Obsolescence veto
 
@@ -207,6 +246,11 @@ Everything loads from `.env`; template in [.env.example](.env.example). Key entr
 | `RISING_ENABLED` | No | `true` | Enable the rising channel |
 | `RISING_DAYS` | No | `90` | Rising channel window |
 | `RISING_MIN_STARS` | No | `500` | Rising channel star floor |
+| `CURATED_ENABLED` | No | `true` | Enable the human-curated channel |
+| `CURATED_DAYS` | No | `30` | Curated channel only reads recommendation files updated in the last N days |
+| `HN_ENABLED` | No | `true` | Enable the community (Hacker News) channel |
+| `HN_DAYS` | No | `7` | HN channel window |
+| `HN_MIN_POINTS` | No | `10` | HN post point floor |
 | `REJECT_BELOW` | No | `65` | Below this, dropped outright — no backlog entry |
 | `NOTIFY_EMPTY` | No | `false` | Push a notice when there are no candidates |
 | `DATA_DIR` | No | `./data` | |
@@ -220,7 +264,10 @@ Everything loads from `.env`; template in [.env.example](.env.example). Key entr
 ├── config.py              Config loading and validation (pydantic-settings)
 ├── models.py              Domain models: Repo / Analysis / Scores / Tldr / AnalyzedProject
 ├── db.py                  SQLite schema, dedup, UPSERT
-├── github_client.py       Search API + README + rate-limit awareness
+├── github_client.py       Search API + README + repo metadata + hard signals
+├── sources_hn.py          Community channel: HN Algolia API
+├── sources_curated.py     Curated channel: recommendation-archive parsing
+├── maturity.py            Deterministic maturity formula (contributors/releases/commits/fork ratio)
 ├── ai_analyzer.py         LLM calls + JSON parsing + scoring + degradation
 ├── report_generator.py    Jinja2 HTML rendering + Markdown archive
 ├── wechat_notifier.py     WeChat Work message construction and delivery
@@ -229,7 +276,7 @@ Everything loads from `.env`; template in [.env.example](.env.example). Key entr
 ├── mock_data.py           Fake data and fake clients for local testing
 ├── templates/
 │   └── report.html.j2     Self-contained dark report template
-├── tests/                 286 unit and end-to-end tests
+├── tests/                 347 unit and end-to-end tests
 ├── scripts/               One-command local verification
 ├── Dockerfile
 ├── docker-entrypoint.sh   PUID/PGID privilege drop (NAS permissions)
@@ -260,7 +307,8 @@ No external failure interrupts the pipeline, and none causes the container to ex
 | LLM key invalid / out of credit | No retry — degrade immediately and warn in the log |
 | GitHub rate limit | Read `X-RateLimit-Reset`, wait, retry; give up if over 5 minutes |
 | GitHub token invalid | Fall back to anonymous requests and continue |
-| One search channel fails | Tolerated; **all** channels failing raises rather than returning empty |
+| HN / curated channel fails | Skip that channel; others keep supplying candidates; only all-channels-failing is reported as an error |
+| Release / contributors request fails | Maturity is computed from the fields already at hand; missing pieces score neutral |
 | WeChat push fails | Retry 3 times (10s apart); the report and archive are written regardless |
 | WeChat not configured | Skip the push, mark `skipped` — it will be pushed once configured |
 | Nothing scores well today | Promote the highest-scoring backlog project (no new LLM call) |

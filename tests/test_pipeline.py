@@ -44,9 +44,10 @@ class TestFullRun:
 
     def test_highest_scorer_wins(self, mock_settings):
         s = run_once(mock_settings, report_date=REPORT_DATE)
-        # agentmesh 的 mock 评分最高 (92/88/86/95)
+        # agentmesh 的 mock 评分最高（career 92 / awareness 78 / utility 88，
+        # maturity 86 由公式算出），且无外部验证加分
         assert s.winner.repo.full_name == "localstack-ai/agentmesh"
-        assert s.winner.total_score == pytest.approx(90.0, abs=0.5)
+        assert s.winner.total_score == pytest.approx(86.2, abs=0.5)
 
     def test_all_candidates_persisted(self, mock_settings):
         run_once(mock_settings, report_date=REPORT_DATE)
@@ -154,7 +155,9 @@ class TestDryRun:
 
 
 class TestFailureModes:
-    def test_github_failure_is_reported_not_raised(self, mock_settings, monkeypatch):
+    def test_search_failure_alone_is_tolerated(self, mock_settings, monkeypatch):
+        """GitHub 搜索挂了，但 HN / 精选通道还有货 —— 照常出报告，
+        这是多通道设计的意义：单通道故障不再等于当天停摆。"""
         from github_client import GitHubError
 
         comps = build_components(mock_settings)
@@ -164,8 +167,31 @@ class TestFailureModes:
 
         monkeypatch.setattr(comps["github"], "search_channels", boom)
         s = run_once(mock_settings, report_date=REPORT_DATE, components=comps)
+        assert s.ok is True
+        assert s.winner is not None
+        assert any("GitHub 搜索" in e for e in s.errors)
+
+    def test_all_channels_failure_is_reported_not_raised(self, mock_settings, monkeypatch):
+        """全部通道都颗粒无收且存在报错 —— 必须当作抓取故障上报，
+        否则会静默跳过，看起来像「今日无新项目」。"""
+        from github_client import GitHubError
+        from sources_hn import HNError
+
+        comps = build_components(mock_settings)
+
+        def boom(**_):
+            raise GitHubError("速率限制")
+
+        def hn_boom(**_):
+            raise HNError("HN 挂了")
+
+        monkeypatch.setattr(comps["github"], "search_channels", boom)
+        monkeypatch.setattr(comps["github"], "fetch_repo_metadata", lambda names: [])
+        comps["hn_fetch"] = hn_boom
+        comps["curated_fetch"] = lambda *a, **k: []
+        s = run_once(mock_settings, report_date=REPORT_DATE, components=comps)
         assert s.ok is False
-        assert "GitHub 抓取失败" in s.reason
+        assert "全部抓取通道失败" in s.reason
 
     def test_push_failure_marks_failed_but_keeps_report(self, mock_settings):
         from wechat_notifier import PushResult
@@ -181,7 +207,8 @@ class TestFailureModes:
 
     def test_no_webhook_leaves_candidate_eligible(self, tmp_path):
         """未配置 webhook 时标记 skipped，配好后第二天还能重推。"""
-        s = Settings(data_dir=tmp_path / "d", mock_mode=False, wechat_webhook_url="")
+        s = Settings(data_dir=tmp_path / "d", mock_mode=False, wechat_webhook_url="",
+                     hn_enabled=False, curated_enabled=False)
         comps = build_components(s)
         from mock_data import MockGitHubClient, MockLLMClient
         from ai_analyzer import AIAnalyzer
@@ -366,7 +393,8 @@ class TestObsoleteRejection:
     def test_archived_repos_are_dropped_before_the_llm_is_called(self, tmp_path, monkeypatch):
         """作者本人已归档 —— 不需要花钱问模型。"""
         from models import Repo
-        s = Settings(data_dir=tmp_path / "d", mock_mode=True, candidate_count=3)
+        s = Settings(data_dir=tmp_path / "d", mock_mode=True, candidate_count=3,
+                     hn_enabled=False, curated_enabled=False)
         comps = build_components(s)
         analyzed: list[str] = []
         orig = comps["analyzer"].analyze

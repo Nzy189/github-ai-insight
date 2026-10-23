@@ -143,6 +143,20 @@ class TestSearchChannels:
             channels=[NEWBORN, RISING], limit=10)
         assert [r.full_name for r in repos] == ["both/x", "old/y"]
 
+    def test_tags_repos_with_channel_source_key(self):
+        """带 source_key 的通道要把来源写进 Repo.source ——
+        报告页「发现来源」与跨通道信号合并都依赖它。"""
+        newborn = SearchChannel("新生", days=3, min_stars=10, source_key="newborn")
+        rising = SearchChannel("新星", days=90, min_stars=500, source_key="rising")
+        session = _Session([
+            _Resp(payload=_items(("new/a", 40))), _Resp(payload=_items()),
+            _Resp(payload=_items(("old/x", 900))), _Resp(payload=_items()),
+        ])
+        repos = GitHubClient(session=session).search_channels(
+            channels=[newborn, rising], limit=4)
+        sources = {r.full_name: r.source for r in repos}
+        assert sources == {"new/a": "newborn", "old/x": "rising"}
+
     def test_one_channel_failing_does_not_kill_the_run(self):
         session = _Session(
             [_Resp(status_code=503)] * 6

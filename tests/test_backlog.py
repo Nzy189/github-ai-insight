@@ -29,7 +29,7 @@ def row(name: str, score: float, status: str = "skipped", *, summary: dict | Non
         "rating": 4,
         "rating_reason": "理由",
         "detailed_intro": "详细介绍",
-        "scores": {"utility": 80, "problem_solving": 80, "popularity": 80, "nas_usability": 80},
+        "scores": {"career_value": 80, "awareness": 80, "maturity": 80, "utility": 80},
     }
     return {
         "repo_name": name,

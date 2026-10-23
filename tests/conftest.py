@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,14 @@ if str(ROOT) not in sys.path:
 
 from config import Settings  # noqa: E402
 from models import Analysis, AnalyzedProject, Repo, Scores  # noqa: E402
+
+
+def iso_days_ago(days: int) -> str:
+    """相对当前时间的 ISO 时间戳 —— maturity 公式按「距今天数」分段，
+    固定日期的 fixture 会随时间推移跨过分段边界，测试就腐化了。"""
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -48,7 +57,8 @@ def repo() -> Repo:
         stars=1234,
         forks=56,
         open_issues=7,
-        created_at="2026-08-10T08:00:00Z",
+        created_at=iso_days_ago(30),
+        pushed_at=iso_days_ago(1),
         owner="acme",
     )
 
@@ -63,7 +73,7 @@ def analysis() -> Analysis:
         rating=4,
         rating_reason="部署简单",
         detailed_intro="## 标题\n\n这是**详细介绍**，带 `代码` 和 [链接](https://example.com)。",
-        scores=Scores(utility=90, problem_solving=80, popularity=70, nas_usability=60),
+        scores=Scores(career_value=90, awareness=80, maturity=70, utility=60),
     )
 
 

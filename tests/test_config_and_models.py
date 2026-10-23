@@ -58,9 +58,9 @@ class TestScores:
         assert sum(SCORE_WEIGHTS.values()) == pytest.approx(1.0)
 
     def test_weighted_total(self):
-        # 90*.35 + 80*.30 + 70*.25 + 60*.10 = 31.5+24+17.5+6 = 79.0
-        s = Scores(utility=90, problem_solving=80, popularity=70, nas_usability=60)
-        assert s.total == pytest.approx(79.0)
+        # 90*.30 + 80*.25 + 70*.25 + 60*.20 = 27+20+17.5+12 = 76.5
+        s = Scores(career_value=90, awareness=80, maturity=70, utility=60)
+        assert s.total == pytest.approx(76.5)
 
     def test_all_hundred(self):
         assert Scores(100, 100, 100, 100).total == pytest.approx(100.0)
