@@ -12,30 +12,30 @@
    无外部字体 / 无 CDN / 离线可用
    ============================================================ */
 :root {
-  --color-bg: #0A0A0B;
-  --color-surface: #111113;
-  --color-surface-elevated: #18181B;
-  --color-text-primary: #FAFAFA;
-  --color-text-secondary: #A1A1AA;
-  --color-text-tertiary: #52525B;
-  --color-text-body: #D4D4D8;
+  --color-bg: #090C10;
+  --color-surface: #10141B;
+  --color-surface-elevated: #161B24;
+  --color-text-primary: #F8FAFC;
+  --color-text-secondary: #94A3B8;
+  --color-text-tertiary: #64748B;
+  --color-text-body: #CBD5E1;
   --color-accent: #3B82F6;
   --color-accent-hover: #60A5FA;
-  --color-accent-subtle: rgba(59, 130, 246, 0.12);
-  --color-border: #27272A;
-  --color-border-subtle: #1E1E21;
-  --color-success: #22C55E;
-  --color-warning: #F59E0B;
-  --color-error: #EF4444;
+  --color-accent-subtle: rgba(59, 130, 246, 0.14);
+  --color-border: rgba(255, 255, 255, 0.08);
+  --color-border-subtle: rgba(255, 255, 255, 0.06);
+  --color-success: #34D399;
+  --color-warning: #FBBF24;
+  --color-error: #F87171;
 
-  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto,
                'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei',
                'Helvetica Neue', Arial, sans-serif;
   --font-mono: 'JetBrains Mono', 'SF Mono', 'Fira Code', 'Cascadia Code',
                Consolas, 'Courier New', monospace;
 
-  --container-max: 800px;
-  --shadow-md: 0 1px 2px rgba(0,0,0,0.3), 0 4px 12px rgba(0,0,0,0.15);
+  --container-max: 1120px;
+  --shadow-md: 0 10px 30px -18px rgba(0,0,0,0.75);
 }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -46,6 +46,13 @@ body {
   margin: 0;
   padding: 0;
   background: var(--color-bg);
+  background-image: radial-gradient(
+    ellipse 80% 420px at 50% -60px,
+    rgba(59, 130, 246, 0.16),
+    rgba(52, 211, 153, 0.06) 48%,
+    transparent 78%
+  );
+  background-repeat: no-repeat;
   color: var(--color-text-primary);
   font-family: var(--font-sans);
   font-size: 16px;
@@ -61,9 +68,15 @@ body {
 
 /* ---------------------------------------------------------- Header */
 .site-header {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  background: rgba(9, 12, 16, 0.82);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
   border-bottom: 1px solid var(--color-border-subtle);
-  padding: 20px 0;
-  margin-bottom: 48px;
+  padding: 14px 0;
+  margin-bottom: 32px;
 }
 .site-header-inner {
   max-width: var(--container-max);
@@ -77,22 +90,27 @@ body {
 .brand {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: 0.01em;
-  color: var(--color-text-secondary);
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--color-text-primary);
 }
 .brand-dot {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: linear-gradient(135deg, #3B82F6, #22C55E);
+  background: linear-gradient(135deg, #3B82F6, #34D399);
+  box-shadow: 0 0 10px rgba(52, 211, 153, 0.65);
 }
 .report-date {
   font-family: var(--font-mono);
   font-size: 12px;
-  color: var(--color-text-tertiary);
+  color: var(--color-text-secondary);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--color-border);
+  padding: 3px 10px;
+  border-radius: 999px;
 }
 
 /* ---------------------------------------------------------- 降级横幅 */
@@ -104,14 +122,41 @@ body {
   background: rgba(245, 158, 11, 0.08);
   border-radius: 12px;
   padding: 16px 20px;
-  margin-bottom: 32px;
+  margin-bottom: 28px;
 }
 .degraded-banner .icon { font-size: 16px; line-height: 1.5; }
 .degraded-banner .text { font-size: 14px; color: #FBBF24; }
 .degraded-banner .text strong { display: block; margin-bottom: 4px; }
 
 /* ---------------------------------------------------------- Hero (B2) */
-.hero { margin-bottom: 48px; }
+.hero {
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(135deg, rgba(22, 28, 39, 0.92) 0%, rgba(16, 20, 27, 0.96) 55%, rgba(14, 26, 28, 0.92) 100%);
+  border: 1px solid var(--color-border);
+  border-radius: 16px;
+  padding: 28px;
+  margin-bottom: 32px;
+  box-shadow: var(--shadow-md);
+}
+.hero::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 2px;
+  background: linear-gradient(90deg, rgba(59, 130, 246, 0.8), rgba(52, 211, 153, 0.7), transparent 85%);
+}
+.report-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 360px;
+  gap: 24px;
+  align-items: start;
+}
+.report-main { min-width: 0; }
+.report-side { min-width: 0; }
+@media (max-width: 960px) {
+  .report-grid { grid-template-columns: 1fr; }
+}
 .backlog-note {
   display: inline-block;
   background: var(--color-accent-subtle);
@@ -439,17 +484,18 @@ section { margin-bottom: 48px; }
   align-items: center;
   justify-content: center;
   min-height: 44px;
-  background: var(--color-accent);
+  background: linear-gradient(135deg, #3B82F6 0%, #2563EB 100%);
   color: #FFFFFF;
-  border: none;
-  border-radius: 8px;
+  border: 1px solid rgba(96, 165, 250, 0.35);
+  border-radius: 10px;
   padding: 10px 20px;
   font-size: 14px;
   font-weight: 500;
   text-decoration: none;
-  transition: background 0.15s ease;
+  box-shadow: 0 8px 20px -10px rgba(59, 130, 246, 0.65);
+  transition: transform 0.15s ease, filter 0.15s ease;
 }
-.btn-primary:hover { background: #2563EB; }
+.btn-primary:hover { filter: brightness(1.08); transform: translateY(-1px); }
 
 .archive-link {
   display: flex;
@@ -622,6 +668,8 @@ footer a:hover { color: var(--color-accent-hover); }
        target="_blank" rel="noopener noreferrer">前往 GitHub 仓库 ↗</a>
   </div>
 
+  <div class="report-grid">
+  <div class="report-main">
   <!-- ============ 技术亮点 ============ -->
   {% if analysis.highlights or analysis.target_audience %}
   <section aria-labelledby="sec-highlights">
@@ -652,7 +700,9 @@ footer a:hover { color: var(--color-accent-hover); }
     </div>
   </section>
   {% endif %}
+  </div>
 
+  <aside class="report-side">
   <!-- ============ 评分依据 ============ -->
   <section aria-labelledby="sec-scores">
     <h2 class="section-title" id="sec-scores">评分依据</h2>
@@ -701,6 +751,8 @@ footer a:hover { color: var(--color-accent-hover); }
   {% if archive_url %}
   <a class="archive-link" href="{{ archive_url }}">📚 查看往期全部推送</a>
   {% endif %}
+  </aside>
+  </div>
 
   <footer>
     <p>由 <strong style="color: var(--color-text-secondary);">GitHub AI Insight</strong> 自动生成 · {{ generated_at }}</p>

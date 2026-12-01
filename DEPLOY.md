@@ -174,6 +174,14 @@ TIMEZONE   HTTP_PORT   PUID   PGID
 git pull && docker compose up -d --build
 ```
 
+**升级到「业务分类」版本后跑一次回填**（给存量记录补分类，幂等，已分类的不会重复调模型）：
+
+```bash
+docker compose exec github-ai-insight python main.py --backfill-categories
+```
+
+不跑也不影响使用 —— 没分类的记录显示在首页「其他」下，新报告从升级起自动带分类。
+
 **看数据**：
 
 ```bash

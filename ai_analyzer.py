@@ -13,6 +13,7 @@ from typing import Any
 
 import requests
 
+from categories import CATEGORY_PROMPT, normalize_category
 from maturity import RepoSignals, compute_maturity
 from models import Analysis, AnalyzedProject, Repo, Scores, Tldr
 
@@ -74,6 +75,7 @@ USER_PROMPT_TEMPLATE = """请分析以下 GitHub 项目，并按指定 JSON 格�
   "rating_reason": "推荐或不推荐的理由，60 字以内",
   "detailed_intro": "面向普通用户的详细介绍，400-700 字。见下方"详细介绍的写法"，必须分段",
   "project_type": "tool | framework | demo_stunt | learning_resource | platform 五选一，见下方"项目类型判定"",
+  "category": "业务分类键，八选一，见下方"业务分类判定"",
   "obsolete": true 或 false（布尔值，见下方"老掉牙判定"）,
   "obsolete_reason": "判为 true 时给出具体理由，30 字以内；判 false 时留空字符串",
   "scores": {{
@@ -108,6 +110,8 @@ USER_PROMPT_TEMPLATE = """请分析以下 GitHub 项目，并按指定 JSON 格�
 判 demo_stunt 不等于判死刑：它的价值在 awareness 维度体现，
 但 career_value 应该如实给低分。反过来，一个能用的工具哪怕朴素，
 career_value 也不该因为「不够酷」而压分。
+
+""" + CATEGORY_PROMPT + """
 
 ## 老掉牙判定（obsolete）
 
@@ -352,6 +356,8 @@ def normalize_analysis(payload: dict[str, Any], repo: Repo,
         LOGGER.warning("project_type 非法 %r，回退 tool", payload.get("project_type"))
         project_type = "tool"
 
+    category = normalize_category(payload.get("category"))
+
     raw_scores = payload.get("scores")
     if not isinstance(raw_scores, dict):
         raw_scores = {}
@@ -377,6 +383,7 @@ def normalize_analysis(payload: dict[str, Any], repo: Repo,
         target_audience=_as_str(payload.get("target_audience")),
         difficulty=difficulty,  # type: ignore[arg-type]
         project_type=project_type,  # type: ignore[arg-type]
+        category=category,
         rating=_clamp_int(payload.get("rating"), 1, 5, 3),
         rating_reason=_as_str(payload.get("rating_reason")),
         detailed_intro=_as_str(payload.get("detailed_intro")) or _as_str(payload.get("one_liner")),
@@ -646,9 +653,16 @@ def restore_from_backlog(row: dict[str, Any]) -> AnalyzedProject | None:
         else None
     )
 
+    analysis = normalize_analysis(payload, repo, maturity=stored_maturity)
+    # 回填出的分类存在 DB 行上，老记录的 ai_summary 里没有这个键 ——
+    # 还原时以行为准，否则候补重推会把回填好的分类覆盖回 other。
+    row_cat = str(row.get("category") or "")
+    if row_cat:
+        analysis.category = row_cat
+
     return AnalyzedProject(
         repo=repo,
-        analysis=normalize_analysis(payload, repo, maturity=stored_maturity),
+        analysis=analysis,
         from_backlog=True,
         backlog_analyzed_at=str(row.get("fetched_at") or "")[:10],
         # 保留当初给出这份分析的模型，不要冒充成现在配置的那个

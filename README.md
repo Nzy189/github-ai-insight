@@ -170,6 +170,7 @@ python main.py --serve              # 只启动报告 HTTP 服务
 python main.py --show-config        # 查看当前配置（密钥脱敏）
 python main.py --test-llm           # 验证 LLM Key / 地址 / 模型是否可用
 python main.py --list               # 查看数据库最近记录
+python main.py --backfill-categories  # 给存量记录补业务分类（升级后跑一次，幂等）
 ```
 
 容器里同样可用，换模型后手动验一下：
@@ -283,6 +284,23 @@ data/
 ---
 
 ## 报告页
+
+### 报告索引（首页）
+
+报告越攒越多后，一个平铺长列表没法反复查阅。索引页按**业务分类**组织，三层浏览：
+
+1. **首页**：分类卡片（每类显示份数）+ 最近 10 份报告 + 折叠的候补池
+2. **分类页** `/?cat=<分类>`：该类全部报告，按月从新到旧分组，顶部搜索框即时过滤
+3. **报告原文**：自包含单文件 HTML
+
+八个业务分类（键存库、中文仅展示）：模型与推理 / AI 编程工具 / 智能体与自动化 /
+知识库与文档 / 自托管与 NAS / 内容与营销 / 学习资源 / 其他。分类由 LLM 在分析时
+按项目实质自动判定（提示词见 `categories.py`），与 `project_type`（形态标签）正交。
+升级到分类版本后，对存量记录跑一次
+`docker compose exec github-ai-insight python main.py --backfill-categories`
+即可归位；没回填的记录显示在「其他」下，不影响使用。
+
+### 单份报告
 
 自包含单文件 HTML，**零外部请求**（无 CDN、无外链字体、无 JS），断网可正常浏览。
 

@@ -40,6 +40,23 @@ class TestSchema:
         db = Database(tmp_path / "deep" / "nested" / "x.db")
         assert db.path.parent.is_dir()
 
+    def test_category_column_added_to_old_database(self, tmp_path):
+        """老库（分类功能之前建的）打开后自动补列，数据不丢。"""
+        path = tmp_path / "old.db"
+        db = Database(path)
+        db.save_project({"repo_name": "a/b", "status": "pushed"})
+        # 模拟分类功能上线前的库：把列删掉再重开，迁移应把它补回来
+        with db.connect() as conn:
+            conn.execute("ALTER TABLE projects DROP COLUMN category")
+
+        db = Database(path)
+        db.save_project({"repo_name": "a/b", "category": "coding_tools",
+                         "status": "pushed"})
+        with db.connect() as conn:
+            got = conn.execute(
+                "SELECT category FROM projects WHERE repo_name = 'a/b'").fetchone()
+        assert got["category"] == "coding_tools"
+
 
 class TestDedup:
     def test_unknown_repo_is_new(self, db):

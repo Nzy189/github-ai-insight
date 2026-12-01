@@ -145,6 +145,33 @@ class TestProjectType:
         assert normalize_analysis(payload, repo).project_type == "tool"
 
 
+class TestCategory:
+    def test_valid_key_passthrough(self, repo):
+        a = normalize_analysis({**GOOD, "category": "coding_tools"}, repo)
+        assert a.category == "coding_tools"
+
+    def test_key_is_case_insensitive(self, repo):
+        a = normalize_analysis({**GOOD, "category": "Coding_Tools"}, repo)
+        assert a.category == "coding_tools"
+
+    @pytest.mark.parametrize("bad", ["nonsense", "", None, 42])
+    def test_invalid_falls_back_to_other(self, repo, bad):
+        assert normalize_analysis({**GOOD, "category": bad}, repo).category == "other"
+
+    def test_missing_falls_back_to_other(self, repo):
+        payload = {k: v for k, v in GOOD.items() if k != "category"}
+        assert normalize_analysis(payload, repo).category == "other"
+
+    def test_degraded_defaults_to_other(self, repo):
+        assert build_degraded_analysis(repo, "测试").category == "other"
+
+    def test_prompt_teaches_categories(self):
+        from ai_analyzer import USER_PROMPT_TEMPLATE
+
+        assert "业务分类判定" in USER_PROMPT_TEMPLATE
+        assert "coding_tools" in USER_PROMPT_TEMPLATE
+
+
 class _StubLLM:
     def __init__(self, reply=None, error=None):
         self.reply, self.error = reply, error

@@ -50,6 +50,8 @@ CREATE INDEX IF NOT EXISTS idx_projects_backlog ON projects(status, total_score 
 #   repo_created_at / repo_pushed_at / forks / open_issues
 #     候补池还原时要重算 maturity 与渲染仓库信息表，这些字段丢了
 #     会让候补项目的成熟度被错算、报告页创建时间显示「—」
+#   category        业务分类键（llm_infra/coding_tools/…）—— 回答「它干什么的业务」，
+#                   与 project_type（它是什么形态）正交，报告页按它归组
 MIGRATIONS: dict[str, str] = {
     "llm_model": "TEXT",
     "from_backlog": "INTEGER DEFAULT 0",
@@ -61,6 +63,7 @@ MIGRATIONS: dict[str, str] = {
     "repo_pushed_at": "TEXT DEFAULT ''",
     "forks": "INTEGER DEFAULT 0",
     "open_issues": "INTEGER DEFAULT 0",
+    "category": "TEXT DEFAULT ''",
 }
 
 _PUSHED_STATUSES = ("pushed", "degraded")

@@ -207,6 +207,7 @@ python main.py --serve              # Report HTTP server only
 python main.py --show-config        # Print current config (secrets masked)
 python main.py --test-llm           # Verify LLM key / endpoint / model
 python main.py --list               # Print recent database records
+python main.py --backfill-categories  # Backfill business categories for existing records (run once after upgrading, idempotent)
 ```
 
 The same commands work inside the container — worth running after swapping models:
@@ -320,6 +321,29 @@ Degraded reports carry an orange dashed warning banner at the top of the page.
 ---
 
 ## The report page
+
+### Report index (landing page)
+
+Once reports pile up, one flat list stops being browsable. The index is organized by
+**business category**, in three levels:
+
+1. **Landing page**: category cards (each shows its count) + the 10 latest reports +
+   a collapsed backlog pool
+2. **Category page** `/?cat=<key>`: every report in that category, grouped by month
+   newest first, with a search box that filters as you type
+3. **The report itself**: a self-contained single HTML file
+
+Eight business categories (keys live in the DB, Chinese labels are display-only):
+models & inference / AI coding tools / agents & automation / knowledge & docs /
+self-hosting & NAS / content & marketing / learning resources / other. The category
+is decided by the LLM at analysis time based on what the project actually does
+(the rubric lives in `categories.py`), orthogonal to `project_type` (the form label).
+After upgrading to the categorized version, run
+`docker compose exec github-ai-insight python main.py --backfill-categories` once
+to place existing records; anything not backfilled shows up under "other" and
+keeps working.
+
+### A single report
 
 A self-contained single HTML file with **zero external requests** (no CDN, no remote fonts, no
 JS) — it renders fine offline.

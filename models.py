@@ -206,6 +206,9 @@ class Analysis:
     # 它在 career_value 上自然拿低分；标签的价值是让读者一眼知道
     # 「这是能用的东西还是值得围观的东西」。
     project_type: ProjectType = "tool"
+    # 业务分类键（categories.CATEGORY_LABELS）。回答「它干什么的业务」，
+    # 报告索引页按它归组；与 project_type（形态）正交。
+    category: str = "other"
     # 老掉牙一票否决。默认 False —— 字段缺失、解析失败、走降级，
     # 都不构成「判死」的依据，绝不能替没做过的判断下结论。
     obsolete: bool = False
@@ -226,6 +229,7 @@ class Analysis:
             "detailed_intro": self.detailed_intro,
             "scores": self.scores.as_dict(),
             "project_type": self.project_type,
+            "category": self.category,
             "obsolete": self.obsolete,
             "obsolete_reason": self.obsolete_reason,
         }
@@ -293,6 +297,7 @@ class AnalyzedProject:
             "llm_model": self.llm_model,
             "source": self.repo.source,
             "project_type": self.analysis.project_type,
+            "category": self.analysis.category,
             "external_signals": json.dumps(
                 self.repo.external_signals, ensure_ascii=False
             ),

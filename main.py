@@ -638,6 +638,7 @@ def build_parser() -> argparse.ArgumentParser:
   python main.py --now --candidates 10    临时调大候选数量
   python main.py --show-config            查看当前配置
   python main.py --test-llm               验证 LLM Key / 地址 / 模型是否可用
+  python main.py --backfill-categories    给存量记录补业务分类（升级后跑一次）
   python main.py --serve                  只启动报告 HTTP 服务
   python main.py --list                   查看数据库最近记录
   python main.py                          常驻：定时调度 + HTTP 服务
@@ -654,6 +655,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--test-llm", action="store_true",
                         help="只发一次最小请求，验证 LLM Key / 地址 / 模型是否可用")
     parser.add_argument("--list", dest="list_db", action="store_true", help="打印数据库最近记录")
+    parser.add_argument("--backfill-categories", dest="backfill_categories",
+                        action="store_true",
+                        help="给存量记录补业务分类（幂等，只处理没有分类的行）")
     parser.add_argument("--model", help="覆盖 LLM_MODEL")
     parser.add_argument("--candidates", type=int, help="覆盖 CANDIDATE_COUNT")
     parser.add_argument("--days", type=int, help="覆盖 SEARCH_DAYS")
@@ -768,6 +772,79 @@ def _print_db(settings: Settings) -> None:
         print(f"{stamp:<12} {r['status'] or '-':<9} {r['total_score'] or 0:>6.1f}  {r['repo_name']}")
 
 
+def _backfill_categories(settings: Settings, client: Any = None) -> int:
+    """一次性给存量记录补业务分类。幂等：只处理 category 为空的行。
+
+    加分类功能之前的 95 条记录没有这个字段，报告页只能把它们堆在
+    「未分类」里。这里用当初 LLM 分析留下的 ai_summary 重新问一次
+    模型，不重新抓仓库 —— 每条几百 token，跑一次就归位。
+    """
+    from ai_analyzer import FatalLLMError, LLMError, extract_json
+    from categories import CATEGORY_LABELS, CATEGORY_PROMPT, normalize_category
+
+    if not settings.llm_api_key:
+        print("❌ LLM_API_KEY 未配置 —— 回填需要调用模型，请先在 .env 中填写")
+        return 1
+
+    db = Database(settings.db_path)
+    with db.connect() as conn:
+        rows = conn.execute(
+            "SELECT id, repo_name, description, topics, one_liner, ai_summary "
+            "FROM projects WHERE category IS NULL OR category = ''"
+        ).fetchall()
+    if not rows:
+        print("没有待回填的记录 —— 全部已有业务分类。")
+        return 0
+
+    print(f"待回填 {len(rows)} 条，开始逐条分类（模型: {settings.llm_model}）")
+    if client is None:
+        client = LLMClient(
+            api_key=settings.llm_api_key,
+            base_url=settings.llm_base_url,
+            model=settings.llm_model,
+            provider=settings.llm_provider,
+            timeout=settings.llm_timeout,
+            max_tokens=256,
+            session=requests.Session(),
+        )
+
+    ok = fail = 0
+    for i, row in enumerate(rows, 1):
+        try:
+            summary = json.loads(row["ai_summary"] or "{}")
+        except json.JSONDecodeError:
+            summary = {}
+        tldr = summary.get("tldr") if isinstance(summary, dict) else None
+        prompt = (
+            CATEGORY_PROMPT
+            + f"\n\n## 项目信息\n- 仓库名: {row['repo_name']}"
+            + f"\n- 官方描述: {row['description'] or '（无）'}"
+            + f"\n- 一句话总结: {row['one_liner'] or '（无）'}"
+            + (f"\n- 痛点: {tldr.get('pain', '')}\n- 方案: {tldr.get('solution', '')}"
+               if isinstance(tldr, dict) else "")
+            + f"\n- Topics: {row['topics'] or '（无）'}"
+            + '\n\n只输出 JSON：{"category": "八选一的键名"}'
+        )
+        try:
+            reply = client.complete("你是项目分类助手，只输出 JSON。", prompt)
+            cat = normalize_category(extract_json(reply).get("category"))
+        except FatalLLMError as exc:
+            print(f"❌ 鉴权或配额失败，中止（第 {i} 条）: {exc}")
+            return 1
+        except (LLMError, ValueError) as exc:
+            fail += 1
+            print(f"  [{i}/{len(rows)}] {row['repo_name']} 失败: {exc}")
+            continue
+        with db.connect() as conn:
+            conn.execute("UPDATE projects SET category = ? WHERE id = ?", (cat, row["id"]))
+        ok += 1
+        print(f"  [{i}/{len(rows)}] {row['repo_name']} → {CATEGORY_LABELS[cat]}")
+
+    print(f"\n回填完成：成功 {ok} 条，失败 {fail} 条"
+          + ("（失败的下次重跑本命令即可，已成功的不会重复调用）" if fail else ""))
+    return 0 if fail == 0 else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -799,6 +876,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.test_llm:
         return _test_llm(settings)
+
+    if args.backfill_categories:
+        return _backfill_categories(settings)
 
     for warning in settings.validation_warnings():
         LOGGER.warning("%s", warning)

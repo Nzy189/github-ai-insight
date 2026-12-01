@@ -151,6 +151,17 @@ class TestRestoreFromBacklog:
         assert r.topics == []
         assert r.html_url == "https://github.com/a/b"
 
+    def test_backfilled_category_survives_restore(self):
+        """回填的分类存在 DB 行上，老记录的 ai_summary 里没有这个键 ——
+        候补重推时必须以行为准，不能把回填好的分类覆盖回 other。"""
+        old = row("old/tool", 84.0)
+        old["category"] = "coding_tools"
+        restored = restore_from_backlog(old)
+        assert restored.analysis.category == "coding_tools"
+
+    def test_restore_without_row_category_falls_back(self):
+        assert restore_from_backlog(row("a/b", 84.0)).analysis.category == "other"
+
 
 class TestPipelineFallback:
     def _seed(self, settings, name: str, score: float) -> None:
