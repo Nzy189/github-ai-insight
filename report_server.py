@@ -270,6 +270,9 @@ li.rcard .nm{
 li.rcard .nm a{color:var(--blue-hi);text-decoration:none}
 li.rcard .nm a:hover{color:#93C5FD;text-decoration:underline}
 li.rcard .nm a::after{content:" ↗";font-size:11px;opacity:0.7}
+li.rcard .nm a.ext{color:inherit}
+li.rcard .nm a.ext:hover{color:var(--blue-hi)}
+li.rcard .nm a.ext::after{content:" GitHub ↗";font-size:11px;opacity:0.55}
 .sc-box{
   flex:0 0 auto;display:flex;flex-direction:column;align-items:flex-end;
   padding:4px 9px;border-radius:8px;border:1px solid transparent;text-align:right;
@@ -667,10 +670,18 @@ class ReportRequestHandler(SimpleHTTPRequestHandler):
             badge += f' <a class="b b-cat" href="/?cat={cat_key}">{cat_label}</a>'
 
         fname = str(r.get("report_path") or "").replace("\\", "/").rsplit("/", 1)[-1]
-        title = (
-            f'<a href="/reports/{html.escape(fname)}">{name}</a>'
-            if fname and fname in existing else name
-        )
+        if fname and fname in existing:
+            title = f'<a href="/reports/{html.escape(fname)}">{name}</a>'
+        else:
+            # 没生成报告（候补池等），名字至少能点到项目主页
+            url = str(r.get("repo_url") or "").strip()
+            if not url.startswith(("https://", "http://")):
+                url = f"https://github.com/{r.get('repo_name') or ''}" if name else ""
+            title = (
+                f'<a class="ext" href="{html.escape(url)}" target="_blank" '
+                f'rel="noopener noreferrer" title="暂无报告，打开项目主页">{name}</a>'
+                if url else name
+            )
 
         sc_cls = self._score_class(score)
         card_cls = "rcard rcard-high" if score >= 80 else "rcard"

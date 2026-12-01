@@ -89,6 +89,32 @@ def test_index_reads_database(tmp_path):
     assert "当日新项目低于 71.0 分时会从这里顶上" in body
 
 
+def test_backlog_without_report_links_to_github(tmp_path):
+    """候补项目没生成报告，名字至少要能点到项目主页；新窗口打开，且和报告链接区分开。"""
+    from db import Database
+
+    (tmp_path / "reports").mkdir()
+    db = Database(tmp_path / "github_ai_insight.db")
+    db.save_project({
+        "repo_name": "a/wait", "repo_url": "https://github.com/a/wait",
+        "one_liner": "候补里的项目", "total_score": 71.0, "status": "skipped",
+    })
+    db.save_project({   # repo_url 不是网址时，按仓库名拼 GitHub 地址
+        "repo_name": "b/noise", "repo_url": "javascript:alert(1)",
+        "one_liner": "地址异常的项目", "total_score": 60.0, "status": "skipped",
+    })
+
+    srv = report_server.start_background(tmp_path, 0)
+    try:
+        _, body = _get(srv.server_address[1], "/")
+    finally:
+        srv.shutdown()
+
+    assert 'class="ext" href="https://github.com/a/wait" target="_blank"' in body
+    assert 'href="https://github.com/b/noise"' in body
+    assert "javascript:" not in body
+
+
 def test_category_page_filters_and_groups(tmp_path):
     """分类页只显示该分类的报告，按月分组，带返回链接和搜索框。"""
     from db import Database
