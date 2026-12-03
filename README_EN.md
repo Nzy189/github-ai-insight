@@ -234,7 +234,7 @@ Everything loads from `.env`; template in [.env.example](.env.example). Key entr
 |------|------|------|------|
 | `LLM_API_KEY` | Yes | — | Without it everything degrades to GitHub metadata summaries |
 | `LLM_BASE_URL` | Yes | `https://api.openai.com/v1` | OpenAI-compatible endpoint; `.env.example` ships 6 provider presets |
-| `LLM_MODEL` | Yes | `gpt-4o` | Model name |
+| `LLM_MODEL` | Yes | `gpt-4o` | Model name; may be a list, `a,b,c` or `["a","b"]` — a model that returns 403 (quota used up) is swapped for the next one and recorded in `data/exhausted_models.json`, so later runs skip it |
 | `LLM_PROVIDER` | No | `openai` | `openai` or `anthropic` |
 | `GITHUB_TOKEN` | No | empty | Anonymous without it — 60 requests/hour |
 | `WECHAT_WEBHOOK_URL` | No | empty | Push is skipped when empty |
@@ -270,6 +270,7 @@ Everything loads from `.env`; template in [.env.example](.env.example). Key entr
 ├── sources_curated.py     Curated channel: recommendation-archive parsing
 ├── maturity.py            Deterministic maturity formula (contributors/releases/commits/fork ratio)
 ├── ai_analyzer.py         LLM calls + JSON parsing + scoring + degradation
+├── model_quota.py         Record of models that hit 403 (quota used up), skipped across runs
 ├── report_generator.py    Jinja2 HTML rendering + Markdown archive
 ├── wechat_notifier.py     WeChat Work message construction and delivery
 ├── report_server.py       Built-in HTTP server (/reports and /health)
@@ -289,6 +290,7 @@ Data produced:
 ```
 data/
 ├── github_ai_insight.db          # WAL mode; the authoritative copy of the backlog
+├── exhausted_models.json         # Models that returned 403, skipped from then on; delete an entry to restore it
 ├── reports/YYYY-MM-DD-{owner}_{repo}.html
 └── archive/
     ├── YYYY-MM/…md               # Projects that were pushed

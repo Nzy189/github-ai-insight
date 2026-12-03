@@ -197,7 +197,7 @@ python main.py --now --model claude-sonnet-4-5 --candidates 10 --days 7
 |------|------|------|------|
 | `LLM_API_KEY` | 是 | — | 不填则全部降级为 GitHub 元数据摘要 |
 | `LLM_BASE_URL` | 是 | `https://api.openai.com/v1` | OpenAI 兼容端点，`.env.example` 里有 6 组服务商预设 |
-| `LLM_MODEL` | 是 | `gpt-4o` | 模型名 |
+| `LLM_MODEL` | 是 | `gpt-4o` | 模型名；可写一组 `a,b,c` 或 `["a","b"]`，某个返回 403（额度用完）就自动换下一个，并记入 `data/exhausted_models.json`，以后的运行直接跳过 |
 | `LLM_PROVIDER` | 否 | `openai` | `openai` 或 `anthropic` |
 | `GITHUB_TOKEN` | 否 | 空 | 不填走匿名，60 次/小时 |
 | `WECHAT_WEBHOOK_URL` | 否 | 空 | 不填则跳过推送 |
@@ -233,6 +233,7 @@ python main.py --now --model claude-sonnet-4-5 --candidates 10 --days 7
 ├── sources_curated.py     「人类精选」通道：推荐存档解析
 ├── maturity.py            成熟度确定性公式（贡献者/release/提交/fork 比）
 ├── ai_analyzer.py         LLM 调用 + JSON 解析 + 打分 + 降级
+├── model_quota.py         已用完额度（403）的模型记录，跨运行跳过
 ├── report_generator.py    Jinja2 渲染 HTML + Markdown 归档
 ├── wechat_notifier.py     企微消息构建与发送
 ├── report_server.py       内置 HTTP 服务（/reports 与 /health）
@@ -252,6 +253,7 @@ python main.py --now --model claude-sonnet-4-5 --candidates 10 --days 7
 ```
 data/
 ├── github_ai_insight.db          # WAL 模式；候补池的权威副本
+├── exhausted_models.json         # 403 过的模型，之后自动跳过；删条目即恢复
 ├── reports/YYYY-MM-DD-{owner}_{repo}.html
 └── archive/
     ├── YYYY-MM/…md               # 推送过的项目

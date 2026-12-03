@@ -175,7 +175,9 @@ class ReportGenerator:
             "report_date": report_date.strftime("%Y-%m-%d"),
             "created_display": _format_date(repo.created_at),
             "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "model_name": "GitHub 元数据兜底" if analysis.degraded else self.model_name,
+            # 配了多个模型时以项目实际用的为准（403 切换后会和配置里的第一个不同）
+            "model_name": "GitHub 元数据兜底" if analysis.degraded
+            else (project.llm_model or self.model_name),
         }
 
     # ------------------------------------------------------------ HTML

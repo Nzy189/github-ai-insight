@@ -24,6 +24,7 @@ from ai_analyzer import AIAnalyzer, LLMClient, pick_winner, restore_from_backlog
 from config import Settings, apply_tls_settings, load_settings, setup_logging
 from db import Database
 from github_client import GitHubClient, GitHubError, SearchChannel
+from model_quota import ExhaustedModelStore
 from models import AnalyzedProject
 from report_generator import ReportGenerator
 from wechat_notifier import WeChatNotifier
@@ -130,7 +131,8 @@ def build_components(settings: Settings) -> dict[str, Any]:
             LLMClient(
                 api_key=settings.llm_api_key,
                 base_url=settings.llm_base_url,
-                model=settings.llm_model,
+                model=settings.llm_models,
+                exhausted_store=ExhaustedModelStore(settings.exhausted_models_path),
                 provider=settings.llm_provider,
                 timeout=settings.llm_timeout,
                 max_tokens=settings.llm_max_tokens,
@@ -140,7 +142,7 @@ def build_components(settings: Settings) -> dict[str, Any]:
             else None
         )
         notifier = WeChatNotifier(settings.wechat_webhook_url)
-        model_name = settings.llm_model
+        model_name = ", ".join(settings.llm_models)
         from sources_curated import fetch_curated_repos
         from sources_hn import fetch_hn_repos
 
@@ -588,11 +590,12 @@ def _startup_llm_check(settings: Settings) -> None:
 
     from ai_analyzer import FatalLLMError, LLMError, extract_json
 
-    LOGGER.info("启动自检：验证 LLM 配置 %s @ %s", settings.llm_model, settings.llm_base_url)
+    LOGGER.info("启动自检：验证 LLM 配置 %s @ %s", ", ".join(settings.llm_models), settings.llm_base_url)
     client = LLMClient(
         api_key=settings.llm_api_key,
         base_url=settings.llm_base_url,
-        model=settings.llm_model,
+        model=settings.llm_models,
+        exhausted_store=ExhaustedModelStore(settings.exhausted_models_path),
         provider=settings.llm_provider,
         timeout=min(settings.llm_timeout, 60),
         max_tokens=256,
@@ -612,7 +615,7 @@ def _startup_llm_check(settings: Settings) -> None:
     except ValueError:
         LOGGER.warning("启动自检：模型可连通但未返回可解析 JSON，可能频繁降级；建议换模型")
         return
-    LOGGER.info("启动自检通过 ✓")
+    LOGGER.info("启动自检通过 ✓（当前可用模型: %s）", client.model)
 
 
 def _safe_run(settings: Settings) -> None:
@@ -707,7 +710,12 @@ def _test_llm(settings: Settings) -> int:
     from ai_analyzer import FatalLLMError, LLMError, extract_json
 
     print(f"端点:   {settings.llm_base_url}")
-    print(f"模型:   {settings.llm_model}")
+    used_up = ExhaustedModelStore(settings.exhausted_models_path).exhausted_models(
+        settings.llm_base_url
+    )
+    print("模型:   " + (" → ".join(
+        f"{m}（已用完，跳过）" if m in used_up else m for m in settings.llm_models
+    ) or "<未配置>"))
     print(f"协议:   {settings.llm_provider}")
     key = settings.llm_api_key
     print(f"Key:    {'<未配置>' if not key else f'已配置 (长度 {len(key)}, 结尾 ...{key[-4:]})'}")
@@ -720,7 +728,8 @@ def _test_llm(settings: Settings) -> int:
     client = LLMClient(
         api_key=key,
         base_url=settings.llm_base_url,
-        model=settings.llm_model,
+        model=settings.llm_models,
+        exhausted_store=ExhaustedModelStore(settings.exhausted_models_path),
         provider=settings.llm_provider,
         timeout=settings.llm_timeout,
         max_tokens=256,
@@ -735,7 +744,8 @@ def _test_llm(settings: Settings) -> int:
         )
     except FatalLLMError as exc:
         print(f"❌ 鉴权或配额失败: {exc}")
-        print("   → 401 检查 LLM_API_KEY；402/429 检查余额与限流；"
+        print("   → 401 检查 LLM_API_KEY；403 说明配置的模型都没额度或没权限；"
+              "402/429 检查余额与限流；"
               "若用的是中转服务，确认 LLM_BASE_URL 结尾是否需要 /v1")
         return 1
     except LLMError as exc:
@@ -744,7 +754,7 @@ def _test_llm(settings: Settings) -> int:
         return 1
 
     elapsed = (datetime.now() - started).total_seconds()
-    print(f"✅ 调用成功，耗时 {elapsed:.1f}s")
+    print(f"✅ 调用成功，耗时 {elapsed:.1f}s，实际使用模型: {client.model}")
     print(f"原始回复: {reply.strip()[:300]}")
 
     try:
@@ -796,12 +806,13 @@ def _backfill_categories(settings: Settings, client: Any = None) -> int:
         print("没有待回填的记录 —— 全部已有业务分类。")
         return 0
 
-    print(f"待回填 {len(rows)} 条，开始逐条分类（模型: {settings.llm_model}）")
+    print(f"待回填 {len(rows)} 条，开始逐条分类（模型: {', '.join(settings.llm_models)}）")
     if client is None:
         client = LLMClient(
             api_key=settings.llm_api_key,
             base_url=settings.llm_base_url,
-            model=settings.llm_model,
+            model=settings.llm_models,
+            exhausted_store=ExhaustedModelStore(settings.exhausted_models_path),
             provider=settings.llm_provider,
             timeout=settings.llm_timeout,
             max_tokens=256,

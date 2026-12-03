@@ -9,12 +9,13 @@ import json
 import logging
 import re
 import time
-from typing import Any
+from typing import Any, Sequence
 
 import requests
 
 from categories import CATEGORY_PROMPT, normalize_category
 from maturity import RepoSignals, compute_maturity
+from model_quota import ExhaustedModelStore
 from models import Analysis, AnalyzedProject, Repo, Scores, Tldr
 
 LOGGER = logging.getLogger(__name__)
@@ -399,26 +400,77 @@ def normalize_analysis(payload: dict[str, Any], repo: Repo,
 
 
 class LLMClient:
-    """OpenAI / Anthropic 兼容的最小客户端。"""
+    """OpenAI / Anthropic 兼容的最小客户端。
+
+    `model` 可以是单个模型名，也可以是按优先级排好的一组。某个模型返回 403
+    （典型场景：该模型的免费额度用完）时立即换下一个重发，并且之后的调用
+    都从新模型开始 —— 一轮要分析好几个项目，不该每个都先撞一次已用完的模型。
+    """
 
     def __init__(
         self,
         *,
         api_key: str,
         base_url: str,
-        model: str,
+        model: str | Sequence[str],
         provider: str = "openai",
         timeout: int = 120,
         max_tokens: int = 4096,
         session: requests.Session | None = None,
+        exhausted_store: ExhaustedModelStore | None = None,
     ) -> None:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
-        self.model = model
+        self.models: list[str] = [model] if isinstance(model, str) else list(model)
+        self.exhausted_store = exhausted_store
+        # 以前的运行里已经 403 过的模型，这次直接跳过
+        self._known_exhausted: set[str] = (
+            exhausted_store.exhausted_models(self.base_url) if exhausted_store else set()
+        )
+        first = self._next_available(0)
+        self._models_exhausted = first is None and bool(self.models)
+        self._model_index = first if first is not None else 0
+        skipped = [m for m in self.models if m in self._known_exhausted]
+        if self._models_exhausted:
+            LOGGER.error(
+                "⚠️ LLM_MODEL 里的模型都已记录为额度用完（%s）。请在 LLM_MODEL 追加新模型，"
+                "或删除 %s 中对应记录后重试",
+                ", ".join(self.models), exhausted_store.path if exhausted_store else "记录文件",
+            )
+        elif skipped:
+            LOGGER.info("跳过已用完额度的模型: %s，当前使用 %s", ", ".join(skipped), self.model)
         self.provider = provider
         self.timeout = timeout
         self.max_tokens = max_tokens
         self.session = session or requests.Session()
+
+    @property
+    def model(self) -> str:
+        """当前在用的模型（403 切换后会变）。"""
+        return self.models[self._model_index] if self.models else ""
+
+    def _next_available(self, start: int) -> int | None:
+        for i in range(start, len(self.models)):
+            if self.models[i] not in self._known_exhausted:
+                return i
+        return None
+
+    def _switch_to_next_model(self, detail: str) -> bool:
+        """当前模型 403：落盘记为用完，换下一个可用的。没有了返回 False。"""
+        old = self.model
+        self._known_exhausted.add(old)
+        if self.exhausted_store is not None:
+            self.exhausted_store.mark(self.base_url, old, detail)
+        nxt = self._next_available(self._model_index + 1)
+        if nxt is not None:
+            self._model_index = nxt
+            LOGGER.warning(
+                "模型 %s 返回 403（%s），自动切换到 %s（第 %d/%d 个）",
+                old, detail, self.model, self._model_index + 1, len(self.models),
+            )
+            return True
+        self._models_exhausted = True
+        return False
 
     def _request_payload(self, system: str, user: str) -> tuple[str, dict, dict]:
         if self.provider == "anthropic":
@@ -466,11 +518,18 @@ class LLMClient:
         """调用 LLM，返回纯文本回复。失败时按 PRD §6.1 重试 2 次（5s / 15s）。"""
         if not self.api_key:
             raise FatalLLMError("LLM_API_KEY 未配置")
+        if not self.models:
+            raise FatalLLMError("LLM_MODEL 未配置")
+        if self._models_exhausted:
+            # 本轮早已确认全部模型 403，不再白发请求
+            raise FatalLLMError(f"所有模型都返回 403: {', '.join(self.models)}")
 
-        url, headers, body = self._request_payload(system, user)
         last_error: Exception | None = None
+        attempt = 0
 
-        for attempt in range(len(RETRY_BACKOFF) + 1):
+        while True:
+            # 每次都重新组装：403 切换模型后 body 里的 model 要跟着变
+            url, headers, body = self._request_payload(system, user)
             try:
                 resp = self.session.post(url, headers=headers, json=body, timeout=self.timeout)
             except requests.RequestException as exc:
@@ -479,6 +538,14 @@ class LLMClient:
             else:
                 if resp.status_code == 401:
                     raise FatalLLMError("LLM API Key 无效 (401)")
+                if resp.status_code == 403:
+                    detail = resp.text[:200]
+                    if self._switch_to_next_model(detail):
+                        # 新模型有自己的重试次数，且不必等待 —— 403 不是瞬时故障
+                        attempt, last_error = 0, None
+                        continue
+                    LOGGER.error("⚠️ 所有模型都返回 403，本轮分析将降级: %s", detail)
+                    raise FatalLLMError(f"所有模型都返回 403: {', '.join(self.models)}")
                 if resp.status_code in (402, 429):
                     LOGGER.error("⚠️ LLM 配额或余额问题 (%s): %s", resp.status_code, resp.text[:200])
                     raise FatalLLMError(f"LLM 配额不足或限流 ({resp.status_code})")
@@ -491,8 +558,10 @@ class LLMClient:
                     last_error = LLMError(f"LLM 返回 {resp.status_code}: {resp.text[:200]}")
                     LOGGER.warning("%s", last_error)
 
-            if attempt < len(RETRY_BACKOFF):
-                time.sleep(RETRY_BACKOFF[attempt])
+            if attempt >= len(RETRY_BACKOFF):
+                break
+            time.sleep(RETRY_BACKOFF[attempt])
+            attempt += 1
 
         raise LLMError(f"LLM 调用重试耗尽: {last_error}")
 
