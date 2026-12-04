@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 from typing import Any, Literal
@@ -92,6 +93,8 @@ class Settings(BaseSettings):
     # --- LLM ---
     llm_api_key: str = ""
     llm_base_url: str = "https://api.openai.com/v1"
+    # 可以只写一个，也可以按优先级写一组：`a,b,c` 或 `["a","b","c"]`。
+    # 某个模型返回 403（常见于免费额度用完）时自动换下一个，见 llm_models。
     llm_model: str = "gpt-4o"
     llm_provider: Literal["openai", "anthropic"] = "openai"
     llm_timeout: int = 120
@@ -153,10 +156,20 @@ class Settings(BaseSettings):
             raise ValueError("必须为正整数")
         return v
 
-    # --- 派生路径 ---
+    # --- 派生 ---
+    @property
+    def llm_models(self) -> list[str]:
+        """LLM_MODEL 解析成有序模型列表（去空、去重，保持顺序）。"""
+        return parse_model_list(self.llm_model)
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "github_ai_insight.db"
+
+    @property
+    def exhausted_models_path(self) -> Path:
+        """403 过（额度用完）的模型记录，见 model_quota.py。"""
+        return self.data_dir / "exhausted_models.json"
 
     @property
     def reports_dir(self) -> Path:
@@ -205,6 +218,32 @@ class Settings(BaseSettings):
             value = data.get(key) or ""
             data[key] = f"<已配置 ...{value[-4:]}>" if value else "<未配置>"
         return data
+
+
+def parse_model_list(raw: str) -> list[str]:
+    """把 `a,b` / `["a","b"]` / `a` 统一解析成模型名列表。
+
+    刻意把 llm_model 保留为 str 而不是 list[str]：pydantic-settings 对 list
+    字段只认 JSON，老配置里的 `LLM_MODEL=glm-5.2` 会直接解析失败。
+    """
+    text = (raw or "").strip()
+    if text.startswith("["):
+        try:
+            items = json.loads(text)
+        except json.JSONDecodeError:
+            # 手写时常见的 ['a', 'b'] 或少了引号 —— 去掉括号按逗号拆
+            items = text.strip("[]").split(",")
+        if not isinstance(items, list):
+            items = [items]
+    else:
+        items = text.split(",")
+
+    models: list[str] = []
+    for item in items:
+        name = str(item).strip().strip("'\"").strip()
+        if name and name not in models:
+            models.append(name)
+    return models
 
 
 def load_settings(**overrides: Any) -> Settings:

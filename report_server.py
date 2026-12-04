@@ -12,14 +12,19 @@ import html
 import logging
 import sqlite3
 import threading
+from datetime import date, datetime, timedelta, timezone
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from categories import CATEGORY_LABELS
 
 LOGGER = logging.getLogger(__name__)
+
+DEFAULT_TZ = "Asia/Dubai"  # 与 config.Settings.timezone 默认值一致
+_WEEKDAYS = "一二三四五六日"
 
 # 分类视觉元数据：图标、副标题与主题色（仅影响展示，不改分类键名）
 _CATEGORY_META: dict[str, dict[str, str]] = {
@@ -488,6 +493,41 @@ document.addEventListener('keydown',function(e){
 });
 """
 
+# 首页「运行概况」块的样式
+OVERVIEW_CSS = """
+.overview{
+  background:var(--surface);border:1px solid var(--border);border-radius:14px;
+  padding:18px 22px;margin:0 0 8px;
+}
+.ov-stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px}
+.ov-stat{
+  padding:10px 14px;border-radius:10px;background:rgba(9,12,16,0.55);border:1px solid var(--border);
+  display:flex;flex-direction:column;gap:2px;
+}
+.ov-sub{font-size:12.5px;font-weight:600;color:var(--text-3);margin:18px 0 8px;letter-spacing:.02em}
+ul.days{display:flex;flex-direction:column;gap:0}
+li.day{
+  display:grid;grid-template-columns:150px 92px 1fr;align-items:baseline;gap:12px;
+  padding:10px 0;border-top:1px solid rgba(255,255,255,0.06);
+}
+li.day:first-child{border-top:none}
+.day-when{display:flex;flex-direction:column;line-height:1.35}
+.day-no{font-size:11px;color:var(--muted)}
+.day-date{font-size:13px;color:var(--text-2)}
+li.day .b{justify-self:start}
+.day-detail{font-size:13px;color:var(--text-2);line-height:1.6;overflow-wrap:anywhere}
+.day-detail a{color:var(--blue-hi);text-decoration:none;font-family:var(--mono)}
+.day-detail a:hover{text-decoration:underline}
+.day-detail .mono{font-size:11.5px;color:var(--emerald)}
+.ov-note{font-size:11.5px;color:var(--muted);margin:10px 0 0}
+@media(max-width:1040px){.ov-stats{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:680px){
+  .ov-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  li.day{grid-template-columns:1fr auto;gap:6px 10px}
+  .day-detail{grid-column:1 / -1}
+}
+"""
+
 _BRAND_SVG = (
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
     'stroke-linecap="round" stroke-linejoin="round">'
@@ -587,7 +627,7 @@ class ReportRequestHandler(SimpleHTTPRequestHandler):
             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
             "<meta name='color-scheme' content='dark'>"
             f"<title>{title}</title>"
-            f"<style>{INDEX_CSS}</style>{head}</head><body>"
+            f"<style>{INDEX_CSS}{OVERVIEW_CSS}</style>{head}</head><body>"
             f"{nav}"
             f"<main class='wrap'>{body}"
             "<footer class='site-foot'>"
@@ -709,6 +749,220 @@ class ReportRequestHandler(SimpleHTTPRequestHandler):
             f'{right_html}</div></li>'
         )
 
+    # ------------------------------------------------------------------ 运行概况
+
+    def _read_runs(self) -> list[dict]:
+        """runs 表是后加的：老库（只跑 --serve、还没跑过新版流水线）没有这张表，按空处理。"""
+        db_path = Path(self.directory) / "github_ai_insight.db"
+        if not db_path.exists():
+            return []
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+            conn.row_factory = sqlite3.Row
+            try:
+                rows = conn.execute("SELECT * FROM runs ORDER BY run_date, id").fetchall()
+            finally:
+                conn.close()
+            return [dict(r) for r in rows]
+        except sqlite3.Error:
+            return []
+
+    def _local_date(self, stamp: object) -> date | None:
+        """库里的时间戳是 UTC ISO 串，换成调度时区的本地日期再按天归组。"""
+        text = str(stamp or "").strip()
+        if not text:
+            return None
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            try:
+                return date.fromisoformat(text[:10])
+            except ValueError:
+                return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(self.server.tz).date()  # type: ignore[attr-defined]
+
+    def _local_dt(self, stamp: object) -> datetime | None:
+        try:
+            dt = datetime.fromisoformat(str(stamp or "").strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(self.server.tz)  # type: ignore[attr-defined]
+
+    @staticmethod
+    def _fmt_day(d: date) -> str:
+        return f"{d.month}月{d.day}日 周{_WEEKDAYS[d.weekday()]}"
+
+    def _render_overview(self, records: list[dict], existing: set[str]) -> str:
+        """首页顶部的运行概况：第几天、推送了多少、几天没推送、推送率、最近三天。
+
+        第 1 天 = 库里最早一条记录（项目或运行记录）的日期。
+        某天算「有推送」= 当天有项目被推送出去（按 pushed_at 的本地日期）。
+        今天还没跑过时，今天不计入天数，免得早上打开页面推送率就被拉低。
+        """
+        runs = self._read_runs()
+        now = self.server.now_fn()  # type: ignore[attr-defined]
+        today = now.date()
+
+        pushed_by_day: dict[date, list[dict]] = {}
+        analyzed_by_day: dict[date, list[dict]] = {}
+        first: date | None = None
+        for r in records:
+            for key in ("fetched_at", "pushed_at"):
+                d = self._local_date(r.get(key))
+                if d and (first is None or d < first):
+                    first = d
+            status = str(r.get("status") or "")
+            if status in ("pushed", "degraded"):
+                d = self._local_date(r.get("pushed_at") or r.get("fetched_at"))
+                if d:
+                    pushed_by_day.setdefault(d, []).append(r)
+            elif status != "retry":
+                d = self._local_date(r.get("fetched_at"))
+                if d:
+                    analyzed_by_day.setdefault(d, []).append(r)
+        runs_by_day: dict[date, list[dict]] = {}
+        for run in runs:
+            try:
+                d = date.fromisoformat(str(run.get("run_date") or "")[:10])
+            except ValueError:
+                continue
+            runs_by_day.setdefault(d, []).append(run)
+            if first is None or d < first:
+                first = d
+        if first is None:
+            return ""
+
+        # 今天的定时点（只有常驻调度模式才知道）。过点 5 分钟还没有任何运行记录 = 到点没跑，
+        # 这一天计入「没推送」；还没到点或正在跑，今天先不计入。
+        tz = self.server.tz  # type: ignore[attr-defined]
+        sched = getattr(self.server, "schedule_time", None)
+        sched_dt: datetime | None = None
+        if sched:
+            try:
+                hh, mm = (int(x) for x in str(sched).split(":"))
+                sched_dt = datetime.combine(today, datetime.min.time(), tzinfo=tz).replace(hour=hh, minute=mm)
+            except ValueError:
+                sched_dt = None
+        today_runs = runs_by_day.get(today) or []
+        missed_today = bool(sched_dt and now >= sched_dt + timedelta(minutes=5)
+                            and not today_runs and today not in pushed_by_day)
+        today_done = (today in pushed_by_day or missed_today
+                      or any(r.get("finished_at") for r in today_runs))
+        last_counted = today if today_done else today - timedelta(days=1)
+        day_no = (today - first).days + 1
+        counted = max((last_counted - first).days + 1, 0)
+        push_days = sum(1 for d in pushed_by_day if first <= d <= last_counted)
+        pushed_total = sum(len(v) for d, v in pushed_by_day.items() if d <= last_counted)
+        no_push = counted - push_days
+        rate = f"{push_days * 100 / counted:.0f}%" if counted else "—"
+        tracking_since = min(runs_by_day) if runs_by_day else None
+
+        def _day_line(d: date) -> tuple[str, str, str]:
+            """返回 (状态标签 class, 标签文字, 详情 html)。"""
+            pushed = pushed_by_day.get(d) or []
+            if pushed:
+                items = []
+                for r in sorted(pushed, key=lambda x: -(float(x.get("total_score") or 0))):
+                    name = html.escape(str(r.get("repo_name") or ""))
+                    fname = str(r.get("report_path") or "").replace("\\", "/").rsplit("/", 1)[-1]
+                    if fname and fname in existing:
+                        href = f"/reports/{fname}"
+                    else:
+                        href = str(r.get("repo_url") or "") or f"https://github.com/{r.get('repo_name') or ''}"
+                    one = html.escape(str(r.get("one_liner") or ""))
+                    items.append(
+                        f'<a href="{html.escape(href)}">{name}</a>'
+                        f' <span class="mono">{float(r.get("total_score") or 0):.1f}</span>'
+                        + (f" · {one}" if one else "")
+                    )
+                return "b-ok", f"推送 {len(pushed)} 个", "；".join(items)
+            day_runs = runs_by_day.get(d) or []
+            if day_runs:
+                run = day_runs[-1]
+                if not run.get("finished_at"):
+                    started = self._local_dt(run.get("started_at"))
+                    hhmm = started.strftime("%H:%M") if started else "某时"
+                    if d == today and started and now - started < timedelta(hours=2):
+                        return "b-blk", "正在运行", f"{hhmm} 开始，跑完后这里会更新"
+                    return ("b-err", "运行中断",
+                            f"{hhmm} 开始运行，但一直没有结束：多半是中途容器重启、NAS 重启或进程被杀。"
+                            f"看容器日志里 {hhmm} 之后的内容")
+                reason = str(run.get("reason") or "")
+                if not run.get("ok"):
+                    return "b-err", "运行失败", html.escape(reason or str(run.get("error") or "原因未知"))
+                if reason == "完成" and run.get("error"):
+                    return "b-err", "推送失败", html.escape(str(run.get("error")))
+                analyzed = int(run.get("analyzed") or 0)
+                if analyzed == 0:
+                    return "b-idle", "没有推送", "去重后没有新项目，候补池也没有可推的"
+                top = run.get("top_score")
+                top_txt = f"，最高 {float(top):.1f} 分" if top is not None else ""
+                why = f"（{html.escape(reason)}）" if reason and reason != "完成" else ""
+                return "b-warn", "没有推送", f"分析了 {analyzed} 个新项目{top_txt}，没有达标的{why}"
+            analyzed_rows = analyzed_by_day.get(d) or []
+            if analyzed_rows:
+                scores = [float(r.get("total_score") or 0) for r in analyzed_rows]
+                top_txt = f"，最高 {max(scores):.1f} 分" if scores else ""
+                return "b-warn", "没有推送", f"分析了 {len(analyzed_rows)} 个新项目{top_txt}，没有达标的"
+            if d == today:
+                if sched_dt is None:
+                    return "b-idle", "今天还没跑", "定时任务跑完后这里会更新"
+                if now < sched_dt:
+                    return "b-idle", "还没到点", f"每天 {sched} 自动运行，现在 {now:%H:%M}"
+                if now < sched_dt + timedelta(minutes=5):
+                    return "b-blk", "即将运行", f"{sched} 的定时任务刚到点，稍后刷新"
+                started = getattr(self.server, "started_at", None)
+                if started and started > sched_dt:
+                    return ("b-err", "错过了今天",
+                            f"服务今天 {started:%H:%M} 才启动，晚于 {sched} 的定时点，今天的定时任务不会再触发。"
+                            f"要补跑可以在容器里执行 <code>python main.py --now</code>，否则等明天 {sched}")
+                since = f"{started:%m-%d %H:%M}" if started else "今天之前"
+                return ("b-err", "到点没跑",
+                        f"服务从 {since} 起一直在运行，但今天 {sched} 的定时任务没有留下运行记录。"
+                        f"看容器日志里 {sched} 前后有没有「开始执行」或报错")
+            if tracking_since and d >= tracking_since:
+                return "b-err", "没有运行", "当天没有运行记录，服务可能没在跑"
+            return "b-idle", "没有记录", "当天没有新项目，或服务没在跑"
+
+        rows = []
+        for offset in range(3):
+            d = today - timedelta(days=offset)
+            if d < first:
+                break
+            cls, label, detail = _day_line(d)
+            rows.append(
+                f'<li class="day"><div class="day-when"><span class="day-no mono">第 {(d - first).days + 1} 天</span>'
+                f'<span class="day-date">{self._fmt_day(d)}</span></div>'
+                f'<span class="b {cls}">{label}</span>'
+                f'<div class="day-detail">{detail}</div></li>'
+            )
+
+        note = ""
+        if tracking_since is None or tracking_since > first:
+            since = f"{tracking_since.isoformat()} 之前" if tracking_since else "目前"
+            note = (f'<p class="ov-note">{since}的「没有推送」是按项目记录推算的：'
+                    "某天没有任何项目记录时，分不清是没有新项目还是服务没跑。</p>")
+
+        return (
+            '<section class="overview">'
+            '<div class="sec-head" style="margin-top:0">'
+            f'<h2>运行概况 <span class="n">第 {day_no} 天</span>'
+            f'<span class="hint">从 {first.isoformat()} 第一条记录算起</span></h2></div>'
+            '<div class="ov-stats">'
+            f'<div class="ov-stat"><span class="kpi-val">{counted}</span><span class="kpi-lbl">已运行天数</span></div>'
+            f'<div class="ov-stat"><span class="kpi-val kpi-green">{pushed_total}</span><span class="kpi-lbl">推送项目</span></div>'
+            f'<div class="ov-stat"><span class="kpi-val">{push_days}</span><span class="kpi-lbl">有推送的天数</span></div>'
+            f'<div class="ov-stat"><span class="kpi-val kpi-amber">{no_push}</span><span class="kpi-lbl">没推送的天数</span></div>'
+            f'<div class="ov-stat"><span class="kpi-val kpi-green">{rate}</span><span class="kpi-lbl">推送率（按天）</span></div>'
+            "</div>"
+            '<h3 class="ov-sub">最近三天</h3>'
+            f'<ul class="days">{"".join(rows)}</ul>{note}</section>'
+        )
+
     # ------------------------------------------------------------------ 首页
 
     def _render_index(self) -> str:
@@ -774,7 +1028,8 @@ class ReportRequestHandler(SimpleHTTPRequestHandler):
                 '</div><div class="cats">' + "".join(cat_items) + "</div>"
             )
 
-        sections = [cards] if cards else []
+        overview = self._render_overview(records, existing)
+        sections = ([overview] if overview else []) + ([cards] if cards else [])
         if pushed:
             recent = "".join(self._row_html(r, existing) for r in pushed[:10])
             more = (f' <span class="hint">共 {len(pushed)} 份，按分类查看全部</span>'
@@ -918,23 +1173,40 @@ class ReportRequestHandler(SimpleHTTPRequestHandler):
         )
 
 
-def create_server(data_dir: Path, port: int) -> ThreadingHTTPServer:
+def create_server(data_dir: Path, port: int, *, timezone_name: str = DEFAULT_TZ,
+                  schedule_time: str | None = None) -> ThreadingHTTPServer:
+    """schedule_time（HH:MM）只在常驻调度模式下传：页面据此判断「今天还没到点」
+    还是「到点了却没跑」。单独 --serve 时没有调度器，不传。"""
     data_dir = Path(data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
     (data_dir / "reports").mkdir(parents=True, exist_ok=True)
     handler = partial(ReportRequestHandler, directory=str(data_dir))
-    return ThreadingHTTPServer(("0.0.0.0", port), handler)
+    server = ThreadingHTTPServer(("0.0.0.0", port), handler)
+    try:
+        tz = ZoneInfo(timezone_name)
+    except (ZoneInfoNotFoundError, ValueError):
+        LOGGER.warning("未知时区 %r，运行概况按 %s 计算", timezone_name, DEFAULT_TZ)
+        tz = ZoneInfo(DEFAULT_TZ)
+    server.tz = tz  # type: ignore[attr-defined]
+    # 「今天」的来源，测试里可以替换
+    server.now_fn = lambda: datetime.now(tz)  # type: ignore[attr-defined]
+    server.schedule_time = schedule_time  # type: ignore[attr-defined]
+    # 服务（也就是调度器所在进程）的启动时刻：晚于今天的定时点启动，今天就不会再跑
+    server.started_at = server.now_fn()  # type: ignore[attr-defined]
+    return server
 
 
-def serve_forever(data_dir: Path, port: int) -> None:
-    server = create_server(data_dir, port)
+def serve_forever(data_dir: Path, port: int, *, timezone_name: str = DEFAULT_TZ) -> None:
+    server = create_server(data_dir, port, timezone_name=timezone_name)
     LOGGER.info("报告 HTTP 服务已启动: http://0.0.0.0:%d/reports", port)
     server.serve_forever()
 
 
-def start_background(data_dir: Path, port: int) -> ThreadingHTTPServer:
+def start_background(data_dir: Path, port: int, *, timezone_name: str = DEFAULT_TZ,
+                     schedule_time: str | None = None) -> ThreadingHTTPServer:
     """在后台线程启动，返回 server 以便调用方 shutdown()。"""
-    server = create_server(data_dir, port)
+    server = create_server(data_dir, port, timezone_name=timezone_name,
+                           schedule_time=schedule_time)
     thread = threading.Thread(target=server.serve_forever, name="report-http", daemon=True)
     thread.start()
     LOGGER.info("报告 HTTP 服务已启动（后台）: http://0.0.0.0:%d/reports", port)

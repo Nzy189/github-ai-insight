@@ -37,7 +37,26 @@ CREATE TABLE IF NOT EXISTS projects (
 CREATE INDEX IF NOT EXISTS idx_projects_status ON projects(status);
 CREATE INDEX IF NOT EXISTS idx_projects_pushed_at ON projects(pushed_at);
 CREATE INDEX IF NOT EXISTS idx_projects_backlog ON projects(status, total_score DESC);
+-- 每次流水线运行记一笔（报告首页的运行概况用）。run_date 是调度时区的本地日期。
+CREATE TABLE IF NOT EXISTS runs (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_date      TEXT NOT NULL,
+    started_at    TIMESTAMP,
+    finished_at   TIMESTAMP,          -- 为空 = 还在跑（或中途被打断，没能写完）
+    ok            INTEGER DEFAULT 0,
+    fetched       INTEGER DEFAULT 0,
+    candidates    INTEGER DEFAULT 0,
+    analyzed      INTEGER DEFAULT 0,
+    pushed_count  INTEGER DEFAULT 0,
+    top_score     REAL,
+    reason        TEXT,
+    error         TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_runs_date ON runs(run_date);
 """
+
+_RUN_COLUMNS = ("run_date", "started_at", "finished_at", "ok", "fetched", "candidates", "analyzed",
+                "pushed_count", "top_score", "reason", "error")
 
 # 后加的列。用 ALTER TABLE 补，老库升级时不丢数据。
 # 每项都是「事后想查却查不到」的东西：
@@ -216,6 +235,42 @@ class Database:
                     _BACKLOG_STATUSES,
                 ).fetchone()["c"]
             )
+
+    def start_run(self, run_date: str, started_at: str) -> int:
+        """运行一开始就落一笔（finished_at 为空），页面据此显示「正在运行」；
+        进程中途被杀时这条会一直没有 finished_at，页面显示「运行中断」。"""
+        with self.connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO runs (run_date, started_at) VALUES (?, ?)", (run_date, started_at)
+            )
+            return int(cur.lastrowid)
+
+    def finish_run(self, run_id: int, run: dict[str, Any]) -> None:
+        payload = dict(run)
+        payload.setdefault("finished_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        cols = [c for c in _RUN_COLUMNS if c in payload and c not in ("run_date", "started_at")]
+        with self.connect() as conn:
+            conn.execute(
+                f"UPDATE runs SET {', '.join(f'{c} = ?' for c in cols)} WHERE id = ?",
+                (*(payload[c] for c in cols), run_id),
+            )
+
+    def record_run(self, run: dict[str, Any]) -> None:
+        """一次性写入一条已完成的运行记录（测试与补录用）。"""
+        payload = dict(run)
+        payload.setdefault("finished_at", payload.get("started_at")
+                           or datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        cols = [c for c in _RUN_COLUMNS if c in payload]
+        with self.connect() as conn:
+            conn.execute(
+                f"INSERT INTO runs ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                tuple(payload[c] for c in cols),
+            )
+
+    def runs(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM runs ORDER BY run_date, id").fetchall()
+        return [dict(r) for r in rows]
 
     def recent(self, limit: int = 20) -> list[dict[str, Any]]:
         with self.connect() as conn:

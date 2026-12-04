@@ -197,7 +197,7 @@ python main.py --now --model claude-sonnet-4-5 --candidates 10 --days 7
 |------|------|------|------|
 | `LLM_API_KEY` | 是 | — | 不填则全部降级为 GitHub 元数据摘要 |
 | `LLM_BASE_URL` | 是 | `https://api.openai.com/v1` | OpenAI 兼容端点，`.env.example` 里有 6 组服务商预设 |
-| `LLM_MODEL` | 是 | `gpt-4o` | 模型名 |
+| `LLM_MODEL` | 是 | `gpt-4o` | 模型名；可写一组 `a,b,c` 或 `["a","b"]`，某个返回 403（额度用完）就自动换下一个，并记入 `data/exhausted_models.json`，以后的运行直接跳过 |
 | `LLM_PROVIDER` | 否 | `openai` | `openai` 或 `anthropic` |
 | `GITHUB_TOKEN` | 否 | 空 | 不填走匿名，60 次/小时 |
 | `WECHAT_WEBHOOK_URL` | 否 | 空 | 不填则跳过推送 |
@@ -233,6 +233,7 @@ python main.py --now --model claude-sonnet-4-5 --candidates 10 --days 7
 ├── sources_curated.py     「人类精选」通道：推荐存档解析
 ├── maturity.py            成熟度确定性公式（贡献者/release/提交/fork 比）
 ├── ai_analyzer.py         LLM 调用 + JSON 解析 + 打分 + 降级
+├── model_quota.py         已用完额度（403）的模型记录，跨运行跳过
 ├── report_generator.py    Jinja2 渲染 HTML + Markdown 归档
 ├── wechat_notifier.py     企微消息构建与发送
 ├── report_server.py       内置 HTTP 服务（/reports 与 /health）
@@ -252,6 +253,7 @@ python main.py --now --model claude-sonnet-4-5 --candidates 10 --days 7
 ```
 data/
 ├── github_ai_insight.db          # WAL 模式；候补池的权威副本
+├── exhausted_models.json         # 403 过的模型，之后自动跳过；删条目即恢复
 ├── reports/YYYY-MM-DD-{owner}_{repo}.html
 └── archive/
     ├── YYYY-MM/…md               # 推送过的项目
@@ -289,6 +291,13 @@ data/
 
 报告越攒越多后，一个平铺长列表没法反复查阅。索引页按**业务分类**组织，三层浏览：
 
+0. **运行概况**（首页最上方）：以库里最早一条记录的日期为第 1 天，显示第几天、已运行天数、
+   推送项目数、有/没推送的天数、推送率（有推送的天数 ÷ 已运行天数；今天还没跑时不计入），
+   以及最近三天每天的情况（推了哪个 / 没推送的原因 / 没运行）。每次流水线运行开始时在
+   `runs` 表落一笔、结束后补全（dry-run 不记）；有这张表之前的日子按项目记录推算。
+   「今天」按定时点（`EXECUTION_TIME`，默认 12:00）判断：没到点显示「还没到点」，
+   正在跑显示「正在运行」，过点没跑显示「到点没跑」——服务晚于定时点才启动时明确写
+   「错过了今天」及补跑方法；开始了却一直没结束的显示「运行中断」
 1. **首页**：分类卡片（每类显示份数）+ 最近 10 份报告 + 折叠的候补池
 2. **分类页** `/?cat=<分类>`：该类全部报告，按月从新到旧分组，顶部搜索框即时过滤
 3. **报告原文**：自包含单文件 HTML
