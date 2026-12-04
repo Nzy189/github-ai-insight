@@ -12,7 +12,7 @@ import signal
 import sys
 import webbrowser
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -43,6 +43,8 @@ class RunSummary:
     reason: str = ""
     fetched: int = 0
     candidates: int = 0
+    analyzed: int = 0
+    top_score: float | None = None
     winner: AnalyzedProject | None = None
     report_path: str = ""
     archive_path: str = ""
@@ -283,16 +285,66 @@ def _merge_channels(per_channel: list[list], limit: int) -> list:
 
 def run_once(settings: Settings, *, report_date: date | None = None,
              components: dict[str, Any] | None = None) -> RunSummary:
-    """执行一次完整流程：抓取 → 去重 → 分析 → 选优 → 报告 → 推送 → 归档。"""
+    """执行一次完整流程：抓取 → 去重 → 分析 → 选优 → 报告 → 推送 → 归档。
+
+    开始时往 runs 表落一笔、结束后补全（dry-run 除外）。报告首页的「运行概况」靠它区分
+    「正在跑」「当天没推送」「当天服务没跑」「跑到一半被打断」。
+    """
     report_date = report_date or datetime.now(ZoneInfo(settings.timezone)).date()
     comps = components or build_components(settings)
+    db: Database = comps["db"]
+    summary = RunSummary()
+    run_id = _start_run(settings, db, report_date)
+    try:
+        _run_pipeline(settings, report_date, comps, summary)
+    except Exception as exc:
+        summary.ok = False
+        summary.reason = f"执行异常: {exc}"
+        _finish_run(settings, db, run_id, summary)
+        raise
+    _finish_run(settings, db, run_id, summary)
+    return summary
+
+
+def _start_run(settings: Settings, db: Database, report_date: date) -> int | None:
+    if settings.dry_run:
+        return None
+    try:
+        return db.start_run(report_date.isoformat(),
+                            datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    except Exception as exc:  # noqa: BLE001 —— 记账失败不能影响主流程
+        LOGGER.warning("运行记录写入失败: %s", exc)
+        return None
+
+
+def _finish_run(settings: Settings, db: Database, run_id: int | None,
+                summary: RunSummary) -> None:
+    if settings.dry_run or run_id is None:
+        return
+    try:
+        db.finish_run(run_id, {
+            "ok": int(summary.ok),
+            "fetched": summary.fetched,
+            "candidates": summary.candidates,
+            "analyzed": summary.analyzed,
+            # notify_empty 时 pushed 也会是 True（推的是「今日无推荐」），只有有赢家才算推送了项目
+            "pushed_count": 1 if summary.pushed and summary.winner is not None else 0,
+            "top_score": summary.top_score,
+            "reason": summary.reason,
+            "error": "; ".join(summary.errors)[:500],
+        })
+    except Exception as exc:  # noqa: BLE001 —— 记账失败不能影响主流程
+        LOGGER.warning("运行记录写入失败: %s", exc)
+
+
+def _run_pipeline(settings: Settings, report_date: date, comps: dict[str, Any],
+                  summary: RunSummary) -> RunSummary:
     db: Database = comps["db"]
     github = comps["github"]
     analyzer: AIAnalyzer = comps["analyzer"]
     generator: ReportGenerator = comps["generator"]
     notifier: WeChatNotifier = comps["notifier"]
 
-    summary = RunSummary()
     LOGGER.info("=" * 64)
     LOGGER.info("开始执行 | 日期 %s | 时区 %s", report_date, settings.timezone)
 
@@ -387,6 +439,10 @@ def run_once(settings: Settings, *, report_date: date | None = None,
             )
     else:
         LOGGER.info("今日无新项目 —— 直接看候补池")
+    summary.analyzed = len(projects)
+    scored = [p.total_score for p in projects
+              if not p.analysis.degraded and not p.analysis.obsolete]
+    summary.top_score = max(scored) if scored else None
 
     # --- 4. 选优：今天的候选 ∪ 候补池，取全局最高分 ----------------------
     # 每天分析 5 个只推 1 个，落选的 4 个过了 GitHub「近 3 天」的搜索窗口
@@ -534,7 +590,9 @@ def run_scheduler(settings: Settings) -> None:
     if settings.serve_reports:
         import report_server
 
-        server = report_server.start_background(settings.data_dir, settings.http_port)
+        server = report_server.start_background(settings.data_dir, settings.http_port,
+                                                     timezone_name=settings.timezone,
+                                                     schedule_time=settings.execution_time)
 
     _startup_llm_check(settings)
 
@@ -897,7 +955,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.serve:
         import report_server
 
-        report_server.serve_forever(settings.data_dir, settings.http_port)
+        report_server.serve_forever(settings.data_dir, settings.http_port,
+                                  timezone_name=settings.timezone)
         return 0
 
     if args.now:

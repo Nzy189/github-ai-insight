@@ -329,6 +329,16 @@ Degraded reports carry an orange dashed warning banner at the top of the page.
 Once reports pile up, one flat list stops being browsable. The index is organized by
 **business category**, in three levels:
 
+0. **Run overview** (top of the landing page): day 1 is the date of the earliest record in
+   the database; shows the day number, days run, projects pushed, days with/without a push,
+   push rate (days with a push ÷ days run; today is excluded until it has run), and each of
+   the last three days (what was pushed / why nothing was / no run). Every pipeline run is
+   logged in the `runs` table when it starts and completed when it ends (dry-runs are not);
+   earlier days are inferred from project records. "Today" is judged against the schedule
+   (`EXECUTION_TIME`, default 12:00): "not yet" before it, "running" while a run is in
+   progress, "missed" after it with no run — stating explicitly when the service only
+   started after the scheduled time and how to run it manually — and "interrupted" for a
+   run that started but never finished
 1. **Landing page**: category cards (each shows its count) + the 10 latest reports +
    a collapsed backlog pool
 2. **Category page** `/?cat=<key>`: every report in that category, grouped by month
